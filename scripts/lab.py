@@ -60,8 +60,14 @@ class Experiment:
     def arm_root(self, arm: str) -> Path:
         return self.lab / self.arm_env(arm) / self.workspace
 
-    def source(self) -> Path:
-        return self.lab / "projects" / self.workspace
+    def mirror(self) -> Path:
+        """The lab's bare mirror of the workspace repo, fetched on demand."""
+        path = self.lab / ".winter" / "lab" / "mirrors" / f"{self.workspace}.git"
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            sh(["git", "clone", "-q", "--bare", self.cfg["workspace_url"], str(path)], timeout=900)
+        sh(["git", "--git-dir", str(path), "fetch", "-q", "origin", "+refs/heads/*:refs/heads/*"], timeout=900)
+        return path
 
 
 # ---------------------------------------------------------------------------
@@ -75,10 +81,10 @@ def standalone_repos(config_text: str) -> list[dict]:
 
 def cmd_pin(args) -> None:
     exp = Experiment(args.experiment)
-    src = exp.source()
-    sh(["git", "fetch", "-q", "origin"], cwd=src)
-    base = sh(["git", "rev-parse", exp.cfg["base"]], cwd=src)
-    config_text = sh(["git", "show", f"{base}:.winter/config.toml"], cwd=src)
+    mirror = exp.mirror()
+    base_ref = exp.cfg["base"].removeprefix("origin/")
+    base = sh(["git", "--git-dir", str(mirror), "rev-parse", base_ref])
+    config_text = sh(["git", "--git-dir", str(mirror), "show", f"{base}:.winter/config.toml"])
     pins = {"workspace_commit": base, "extensions": {}}
     for repo in standalone_repos(config_text):
         if "ref" in repo:
@@ -135,8 +141,13 @@ def cmd_arm(args) -> None:
     pins["extensions"].update(arm.get("pins", {}))
 
     env = exp.arm_env(args.arm)
-    sh(["winter", "ws", "init", env], cwd=exp.lab)
+    sh(["winter", "ws", "init", env], cwd=exp.lab)  # the env: a directory and a port-band index
     root = exp.arm_root(args.arm)
+    if not root.exists():
+        # A shared clone, not a worktree: objects come from the mirror, but the arm owns a real
+        # .git directory, which a winter workspace root needs.
+        sh(["git", "clone", "-q", "--shared", "--no-checkout", str(exp.mirror()), str(root)])
+        sh(["git", "remote", "set-url", "origin", exp.cfg["workspace_url"]], cwd=root)
     branch = f"lab/{exp.name}/{args.arm}"
     sh(["git", "checkout", "-q", "-B", branch, pins["workspace_commit"]], cwd=root)
 
