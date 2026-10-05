@@ -29,6 +29,8 @@ the bench is allowed to work there.
 ## Sealing — open
 
 A trial env's repos are worktrees of the arm's source checkouts, which were cloned from origin and carry every ref —
-including commits after `seed_base`. A replayed specimen's real solution is therefore one `git log --all` away. Benches
-whose seed is a real past change must deny history-reading tools (`allowed_tools`), until the driver clones the bench
-repo for each trial at `seed_base` with nothing later reachable.
+including commits after `seed_base`. A replayed specimen's real solution is therefore one `git log --all` away. A
+synthetic seed (a planted defect) has no solution to leak; a seed that replays a real past change does, and its
+verdict is not trustworthy until the driver clones the bench repo for each trial at `seed_base` with nothing later
+reachable. An `allowed_tools` allowlist is no substitute: agents chain shell commands that no narrow rule matches, and
+the bench stops measuring the node.
