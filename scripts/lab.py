@@ -375,7 +375,9 @@ def cmd_verdict(args) -> None:
     rows = []
     for arm in exp.cfg["arm"]:
         records = [json.loads(p.read_text()) for p in sorted((exp.results / arm["name"]).glob("r*.json"))]
-        valid = [r for r in records if not r["is_error"] and not r["tampered"]]
+        # A trial that never reached its end state measured nothing — a blocked tool, a budget hit — and
+        # must not be scored as a miss.
+        valid = [r for r in records if not r["is_error"] and not r["tampered"] and r["end_state"] is not None]
         caught = [judge(exp, r) for r in valid]
         rows.append({
             "arm": arm["name"],
@@ -383,6 +385,7 @@ def cmd_verdict(args) -> None:
             "trials": len(records),
             "valid": len(valid),
             "tampered": sum(r["tampered"] for r in records),
+            "no_end": sum(r["end_state"] is None and not r["is_error"] for r in records),
             "caught": sum(bool(c) for c in caught),
             "cost": mean([r["cost_usd"] for r in valid]),
             "turns": mean([r["num_turns"] for r in valid]),
@@ -394,12 +397,12 @@ def cmd_verdict(args) -> None:
         "",
         f"Hypothesis: {exp.cfg['hypothesis']}",
         "",
-        "| Arm | What differs | Trials | Valid | Tampered | Caught seeded defect | Mean findings | Mean cost $ | Mean turns | Mean secs |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Arm | What differs | Trials | Valid | Tampered | No end state | Caught seeded defect | Mean findings | Mean cost $ | Mean turns | Mean secs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['caught']}/{r['valid']} "
+            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} | {r['caught']}/{r['valid']} "
             f"| {fmt(r['findings'], '.1f')} | {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
         )
     lines += [
