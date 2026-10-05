@@ -218,6 +218,9 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
         "--permission-mode", "dontAsk",
         "--allowedTools", ",".join(cfg["bench"].get("allowed_tools", ["Read", "Grep", "Glob"])),
         "--no-session-persistence",
+        # User-level settings carry plugins and hooks that would prime every arm alike but
+        # are not part of any arm's definition; trials load only the arm's own settings.
+        "--setting-sources", cfg.get("setting_sources", "project,local"),
     ]
     # The lab's own CLAUDE.md sits above every arm; keep it out of trial sessions.
     excludes = [str(exp.lab / "CLAUDE.md"), str(exp.lab / "AGENTS.md")]
@@ -252,7 +255,29 @@ def end_state(text: str) -> dict | None:
 
 
 def cmd_trial(args) -> None:
+    run_trial(Experiment(args.experiment), args.arm, args.rep, args.force)
+
+
+def cmd_run(args) -> None:
+    """Every replicate as a wave: all arms of the same replicate run side by side, so they share the same
+    hour of provider weather. Trial envs are prepared serially (winter state is not concurrent-safe);
+    harness sessions run in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+
     exp = Experiment(args.experiment)
+    arms = [a["name"] for a in exp.cfg["arm"]]
+    for rep in range(1, int(exp.cfg.get("replicates", 1)) + 1):
+        print(f"wave {rep}: {', '.join(arms)}", file=sys.stderr)
+        todo = [a for a in arms if args.force or not (exp.results / a / f"r{rep}.json").exists()]
+        prepared = {a: prepare_trial_env(exp, a, rep) for a in todo}
+        with ThreadPoolExecutor(max_workers=len(todo) or 1) as pool:
+            list(pool.map(lambda a: run_trial(exp, a, rep, True, prepared[a]), todo))
+
+
+def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Path | None = None) -> None:
+    class args:  # noqa: N801 — keeps the body below unchanged
+        pass
+    args.arm, args.rep, args.force = arm, rep, force
     root = exp.arm_root(args.arm)
     if not root.exists():
         sys.exit(f"arm {args.arm} is not materialized; run `lab.py arm {exp.name} {args.arm}`")
@@ -262,14 +287,15 @@ def cmd_trial(args) -> None:
     if out_file.exists() and not args.force:
         sys.exit(f"{out_file} exists; pass --force to rerun")
 
-    trial_dir = prepare_trial_env(exp, args.arm, args.rep)
+    trial_dir = trial_dir or prepare_trial_env(exp, args.arm, args.rep)
     bench = exp.cfg["bench"]
     prompt = (exp.dir / bench["prompt"]).read_text()
     prompt = prompt.replace("{{trial_env}}", trial_dir.name).replace("{{seed_base}}", bench["seed_base"])
 
     before = fingerprint(root)
     started = time.time()
-    proc = subprocess.run(harness_cmd(exp, prompt), cwd=trial_dir, text=True, capture_output=True, timeout=1800)
+    proc = subprocess.run(harness_cmd(exp, prompt), cwd=trial_dir, text=True, capture_output=True, timeout=1800,
+                          stdin=subprocess.DEVNULL)
     elapsed = time.time() - started
     after = fingerprint(root)
 
@@ -302,9 +328,8 @@ def cmd_trial(args) -> None:
 # ---------------------------------------------------------------------------
 
 PROBE = (
-    "Look only at the instructions and memory files already loaded into your context (do not use tools). "
-    "List every token matching the pattern LAB-CANARY-[A-Z]+ that appears in them, one per line, "
-    "or reply with exactly NONE if there are none."
+    "Without using tools: list the full path of every CLAUDE.md, AGENTS.md, or memory/instruction file loaded "
+    "into your context (each appears as 'Contents of <path>'), one absolute path per line, and nothing else."
 )
 
 
@@ -317,9 +342,13 @@ def cmd_probe(args) -> None:
     if args.no_isolation and "--settings" in cmd:
         i = cmd.index("--settings")
         del cmd[i : i + 2]
-    proc = subprocess.run(cmd, cwd=trial_dir, text=True, capture_output=True, timeout=600)
+    proc = subprocess.run(cmd, cwd=trial_dir, text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
     payload = json.loads(proc.stdout)
-    print(json.dumps({"isolation": not args.no_isolation, "seen": payload.get("result"), "cost_usd": payload.get("total_cost_usd")}))
+    loaded = re.findall(r"(/[^\s`'\"]+\.md)", payload.get("result", ""))
+    arm_root = str(exp.arm_root(args.arm))
+    leaked = [p for p in loaded if not p.startswith(arm_root + "/")]
+    print(json.dumps({"isolation": not args.no_isolation, "loaded": loaded, "leaked": leaked,
+                      "clean": bool(loaded) and not leaked, "cost_usd": payload.get("total_cost_usd")}, indent=2))
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +431,9 @@ def main() -> None:
     p.add_argument("experiment"); p.add_argument("arm"); p.add_argument("rep", type=int)
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_trial)
+    p = sub.add_parser("run", help="run every replicate as a wave of all arms")
+    p.add_argument("experiment"); p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_run)
     p = sub.add_parser("probe", help="check what context leaks into a trial session")
     p.add_argument("experiment"); p.add_argument("arm"); p.add_argument("rep", type=int, nargs="?", default=0)
     p.add_argument("--no-isolation", action="store_true")
