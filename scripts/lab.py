@@ -156,7 +156,7 @@ def cmd_arm(args) -> None:
     config = root / ".winter" / "config.toml"
     config.write_text(pin_config(config.read_text(), pins["extensions"]))
     sh(["git", "add", "-A"], cwd=root)
-    sh(["git", "commit", "-q", "--allow-empty", "-m", f"lab: {exp.name} arm {args.arm}\n\n{arm.get('note', '')}"], cwd=root)
+    sh(["git", "-c", "user.name=winter-lab", "-c", "user.email=lab@localhost", "commit", "-q", "--allow-empty", "-m", f"lab: {exp.name} arm {args.arm}\n\n{arm.get('note', '')}"], cwd=root)
 
     idx = env_index(exp.lab, env)
     base_port = ARM_PORT_FLOOR + idx * ARM_PORT_SPAN
@@ -232,7 +232,7 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
     sh(["git", "reset", "-q", "--hard", bench["seed_base"]], cwd=repo_dir)
     if seed := bench.get("seed"):
         sh(["git", "apply", str(exp.dir / seed)], cwd=repo_dir)
-        sh(["git", "-c", "user.name=lab", "-c", "user.email=lab@localhost", "commit", "-q", "-am",
+        sh(["git", "-c", "user.name=winter-lab", "-c", "user.email=lab@localhost", "commit", "-q", "-am",
             bench.get("seed_message", "seeded change under review")], cwd=repo_dir)
     return root / tenv
 
