@@ -275,19 +275,16 @@ def cmd_run(args) -> None:
 
 
 def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Path | None = None) -> None:
-    class args:  # noqa: N801 — keeps the body below unchanged
-        pass
-    args.arm, args.rep, args.force = arm, rep, force
-    root = exp.arm_root(args.arm)
+    root = exp.arm_root(arm)
     if not root.exists():
-        sys.exit(f"arm {args.arm} is not materialized; run `lab.py arm {exp.name} {args.arm}`")
-    out_dir = exp.results / args.arm
+        sys.exit(f"arm {arm} is not materialized; run `lab.py arm {exp.name} {arm}`")
+    out_dir = exp.results / arm
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / f"r{args.rep}.json"
-    if out_file.exists() and not args.force:
+    out_file = out_dir / f"r{rep}.json"
+    if out_file.exists() and not force:
         sys.exit(f"{out_file} exists; pass --force to rerun")
 
-    trial_dir = trial_dir or prepare_trial_env(exp, args.arm, args.rep)
+    trial_dir = trial_dir or prepare_trial_env(exp, arm, rep)
     bench = exp.cfg["bench"]
     prompt = (exp.dir / bench["prompt"]).read_text()
     prompt = prompt.replace("{{trial_env}}", trial_dir.name).replace("{{seed_base}}", bench["seed_base"])
@@ -306,8 +303,8 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     result_text = payload.get("result", "") or ""
     record = {
         "experiment": exp.name,
-        "arm": args.arm,
-        "replicate": args.rep,
+        "arm": arm,
+        "replicate": rep,
         "end_state": end_state(result_text),
         "result": result_text,
         "is_error": payload.get("is_error", proc.returncode != 0),
