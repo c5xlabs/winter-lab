@@ -182,6 +182,9 @@ def cmd_arm(args) -> None:
 
 def fingerprint(root: Path) -> dict:
     head = sh(["git", "rev-parse", "HEAD"], cwd=root)
+    # The definition is the tree, not the commit: two arms cut identically (an A/A pair)
+    # differ only in their commit messages and must fingerprint the same.
+    tree = sh(["git", "rev-parse", "HEAD^{tree}"], cwd=root)
     dirty = sh(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root)
     exts = {}
     ext_dir = root / ".winter" / "ext"
@@ -190,8 +193,9 @@ def fingerprint(root: Path) -> dict:
             "commit": sh(["git", "rev-parse", "HEAD"], cwd=ext),
             "dirty": bool(sh(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ext)),
         }
-    digest = hashlib.sha256(json.dumps([head, dirty, exts], sort_keys=True).encode()).hexdigest()[:16]
-    return {"workspace_commit": head, "workspace_dirty": bool(dirty), "extensions": exts, "fingerprint": digest}
+    digest = hashlib.sha256(json.dumps([tree, dirty, exts], sort_keys=True).encode()).hexdigest()[:16]
+    return {"workspace_commit": head, "workspace_tree": tree, "workspace_dirty": bool(dirty), "extensions": exts,
+            "fingerprint": digest}
 
 
 def cmd_fingerprint(args) -> None:
