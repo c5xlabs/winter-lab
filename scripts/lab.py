@@ -155,6 +155,8 @@ def cmd_arm(args) -> None:
         f'service_prefix = "lab{idx}"\nbase_port = {base_port}\n\n{git_identity(exp.lab)}'
     )
     print(f"initializing arm workspace {root} (clones every declared repo) …", file=sys.stderr)
+    # Each arm carries its own winter CLI; mise refuses an untrusted toolchain file.
+    sh(["mise", "trust", "-q", str(root / "tools" / "winter-cli" / "mise.toml")])
     sh(["winter", "ws", "init"], cwd=root, timeout=1800)
     record = {"arm": args.arm, "branch": branch, "base_port": base_port, **fingerprint(root)}
     exp.results.mkdir(parents=True, exist_ok=True)
