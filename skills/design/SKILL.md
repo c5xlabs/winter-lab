@@ -18,8 +18,8 @@ Read `winter-lab:/context/experiments.md` in full before writing anything.
    plausible change, and write `[judge].markers` that match a finding naming it — then test the markers against a
    finding you would accept and one you would not.
 4. **Write `bench.md`** by the keep / seed / end transformation, with the transformation recorded in a leading comment.
-   Set `allowed_tools` to exactly what the bench's commands need, matched against the commands the prompt itself tells
-   the agent to run — `Bash(git diff:*)` does not match `git -C blizzard diff`.
+   Leave the permission posture at the fleet's own unless the variable is the posture: agents chain commands
+   (`cd <root> && git … | head`) that no narrow allowlist matches, and a denied bench measures nothing.
 5. **Write the arms.** A control, its A/A twin, and each treatment as a patch against the workspace at `base`, or a pin
    override for an extension version. Make each patch the smallest diff that expresses the variable.
 6. **Choose the scale.** Two or three replicates prove the machinery; say so to the user, with the per-trial budget and

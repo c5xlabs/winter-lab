@@ -18,6 +18,7 @@ budget_usd_per_trial = 1.50                                        # the harness
 replicates = 2                                                     # waves; each wave runs every arm once
 # setting_sources = "project,local"                                # default: user settings never reach a trial
 # isolate_lab_context = true                                       # default: lab CLAUDE.md/AGENTS.md excluded
+# permission_mode = "bypassPermissions"                            # default: the fleet workers' own posture
 
 [bench]
 prompt = "bench.md"                 # the transformed node prompt; {{trial_env}} and {{seed_base}} are substituted
@@ -25,7 +26,7 @@ repo = "blizzard"                   # the arm's project repo the seed lands in
 seed_base = "<full sha>"            # the commit the trial env's repo is reset to before seeding
 seed = "seed.patch"                 # applied and committed as the change the bench works on
 seed_message = "…"                  # the seeded commit's message — the work item's stated intent
-allowed_tools = ["Read", "Grep", "Glob", "Bash(git diff:*)"]
+# allowed_tools = ["Read", "Grep"]  # optional allowlist; narrows the bench below the fleet's posture
 
 [judge]
 kind = "markers"                    # every regex must match the end state or result text

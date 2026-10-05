@@ -215,13 +215,16 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
         "--model", cfg["model"],
         "--output-format", "json",
         "--max-budget-usd", str(cfg.get("budget_usd_per_trial", 1.0)),
-        "--permission-mode", "dontAsk",
-        "--allowedTools", ",".join(cfg["bench"].get("allowed_tools", ["Read", "Grep", "Glob"])),
+        # Default to the posture the fleet's own workers run under, so the bench measures the node as it
+        # really runs; the tamper check, not a permission prompt, is what guards the arm.
+        "--permission-mode", cfg.get("permission_mode", "bypassPermissions"),
         "--no-session-persistence",
         # User-level settings carry plugins and hooks that would prime every arm alike but
         # are not part of any arm's definition; trials load only the arm's own settings.
         "--setting-sources", cfg.get("setting_sources", "project,local"),
     ]
+    if tools := cfg["bench"].get("allowed_tools"):
+        cmd += ["--allowedTools", ",".join(tools)]
     # The lab's own CLAUDE.md sits above every arm; keep it out of trial sessions.
     excludes = [str(exp.lab / "CLAUDE.md"), str(exp.lab / "AGENTS.md")]
     if exp.cfg.get("isolate_lab_context", True):
@@ -310,6 +313,7 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "is_error": payload.get("is_error", proc.returncode != 0),
         "cost_usd": payload.get("total_cost_usd"),
         "num_turns": payload.get("num_turns"),
+        "permission_denials": len(payload.get("permission_denials") or []),
         "duration_s": round(elapsed, 1),
         "usage": payload.get("usage"),
         "fingerprint_before": before["fingerprint"],
@@ -317,7 +321,8 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "tampered": before["fingerprint"] != after["fingerprint"],
     }
     out_file.write_text(json.dumps(record, indent=2) + "\n")
-    print(json.dumps({k: record[k] for k in ("arm", "replicate", "is_error", "cost_usd", "num_turns", "duration_s", "tampered")}))
+    print(json.dumps({k: record[k] for k in ("arm", "replicate", "is_error", "cost_usd", "num_turns", "permission_denials",
+                                              "duration_s", "tampered")}))
 
 
 # ---------------------------------------------------------------------------
