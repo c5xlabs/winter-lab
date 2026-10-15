@@ -338,6 +338,9 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "duration_s": round(elapsed, 1),
         "usage": payload.get("usage"),
         "transcript": transcript.name,
+        # The model that answered, not the one asked for: an alias resolves at run time, and an ID the harness does
+        # not know is passed through unchecked.
+        "models": sorted((payload.get("modelUsage") or {}).keys()),
         "fingerprint_before": before["fingerprint"],
         "fingerprint_after": after["fingerprint"],
         "tampered": before["fingerprint"] != after["fingerprint"],
