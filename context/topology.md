@@ -1,43 +1,70 @@
 # Lab topology
 
-How the lab lays arms out on disk, and why each choice is the way it is.
+How the lab lays arms out on disk, and which part of it winter owns.
 
-## Mirrors, not repo declarations
+## The workspace under study is a nested project repo
 
-The workspaces under study are **not** declared in the lab's `.winter/config.toml`. Winter adopts any standalone repo
-whose root carries an `AGENTS.md` as an eager extension, so declaring `blizzard-workspace` would `@`-import its entire
-context into every session the lab's own operator runs. `lab.py` keeps a bare mirror per workspace at
-`.winter/lab/mirrors/<workspace>.git` instead, cloned on first use and fetched on every `pin` and `arm`.
+The lab declares each workspace it studies as a `[[project_repository]]` with `nested = true`:
 
-## Arms are shared clones inside lab envs
+```toml
+[[project_repository]]
+name = "blizzard-workspace"
+url = "git@github.com:paul-gross/blizzard-workspace.git"
+nested = true
+envs = 10                                          # trial envs per arm: t0 plus up to nine replicates
+cmd = ["mise trust -q tools/winter-cli/mise.toml"]  # each arm runs the winter CLI its own commit carries
+```
 
-`lab.py arm` runs `winter ws init <exp>-<arm>` in the lab — the env supplies a directory and a stable env index — then
-`git clone --shared` from the mirror into `<exp>-<arm>/<workspace>/`. The clone borrows the mirror's objects, so an arm
-costs a checkout, not a download.
+`nested = true` makes the repo data to the lab, never an extension: its root `AGENTS.md`, skills, and agents reach
+nothing in the lab's own sessions. `projects/<workspace>/` is the lab's source checkout, where every arm's branch lives;
+winter never initializes it as a workspace.
 
-An arm is not a git worktree. Winter writes `<workspace-root>/.git/info/exclude` as a path, and in a worktree `.git` is
-a file, so `winter ws init` inside a worktree-shaped arm clones and pins correctly and then fails every exclude write.
-Resolving the path with `git rev-parse --git-path info/exclude` in winter would make worktree arms possible; until
-then, arms are clones.
+The workspace's own commit must carry a winter CLI with nested-workspace support (`ws fingerprint`,
+`ws update --freeze`), and it must gitignore what its `ws init` writes at its root (`.winter/config.local.toml`,
+`.winter/state.toml`, `AGENTS.winter.md`), or every arm reads as dirty.
 
-## What `lab.py arm` writes
+Every lab env holds a worktree of every nested repo the lab declares, so a lab studies one workspace at a time.
 
-1. Branch `lab/<exp>/<arm>` at the pinned workspace commit, the arm's patch applied, every extension's `ref` written
-   from `pins.json`, committed as the lab.
-2. `.winter/config.local.toml` with `service_prefix = "lab<index>"` and `base_port = 20000 + index × 500`, from the lab
-   env's own index, so an arm's services never collide with another arm's or with a project workspace on the host —
-   every clone of a workspace otherwise carries the same committed `base_port` and `service_prefix`. The lab's git
-   identity is copied in; nothing else from any local overlay is, so an arm carries no secrets and no private repos
-   unless an arm patch declares them.
-3. `mise trust` on the arm's own `tools/winter-cli/mise.toml` — each arm runs the winter CLI its own commit carries.
-4. `winter ws init` inside the arm: its projects, its extensions at their pins, its `AGENTS.winter.md`.
+## Pins are frozen once, in a throwaway env
+
+`lab.py pin` cuts lab env `<exp>-pin` at `base`, lets winter initialize it, runs `winter ws update --freeze` inside —
+`ref = "<sha>"` on every standalone plus the matching `config.lock` — and saves that diff as the experiment's
+`pins.patch`, with `pins.json` recording `base` and each extension's commit for reading. The env is then destroyed.
+Because the pins live in the experiment folder, an arm can be rebuilt on any machine.
+
+## Arms are nested workspaces in lab envs
+
+`lab.py arm` builds the arm's tree — `base` + `pins.patch` + the arm's patch — in a throwaway index, commits it as the
+lab, and points the branch named for the env (`<exp>-<arm>`) at that commit. Then `winter ws init <exp>-<arm>` does the
+rest, because winter checks out an existing env-named branch:
+
+1. The env's worktree `<exp>-<arm>/<workspace>/` on that branch — a linked git worktree, whose exclude blocks winter
+   keeps to that worktree alone.
+2. The entry's `cmd` (`mise trust`), run without the lab CLI's own environment.
+3. The delegated keys in the arm's `.winter/config.local.toml`: `base_port` is the lab env's port base, `service_prefix`
+   is `lab-<exp>-<arm>`, `envs_per_workspace` is `envs + 1`, and `[git]` is inherited from the lab's overlay. Nothing
+   else from the lab's overlay reaches an arm.
+4. A bare `winter ws init` inside the arm: its projects, its extensions at their pins, its `AGENTS.winter.md`.
+
+An arm's port footprint is `(envs + 2) × 20`, and winter refuses an env whose nested footprint exceeds the lab's
+`ports_per_env`. Raise both together. `lab.py` refuses an experiment whose `replicates + 1` exceeds `envs`.
+
+Re-running `arm` on a materialized arm re-runs `winter ws init` if the arm is still the same tree, and refuses if it is
+not. To re-cut an arm, run `winter ws destroy <exp>-<arm> --force` first. The `--force` is needed because the arm's lab
+commit is never pushed, so winter counts it as unpushed work.
 
 ## Trials are the arm's own feature envs
 
-A trial runs in `t<rep>`, created with the arm's own `winter ws init t<rep>`. The bench repo's worktree is reset to
-`seed_base` and the seed committed on top. The harness's working directory is the trial env, so the arm's `CLAUDE.md`
-is the nearest ancestor and the trial sees the arm's workspace exactly as an agent in a feature env of that workspace
-would.
+A trial runs in `t<rep>`, created with the arm's own `winter ws init t<rep>`, inside the arm's port band. The bench
+repo's worktree is reset to `seed_base` and the seed committed on top. The harness's working directory is the trial env,
+so the arm's `CLAUDE.md` is the nearest ancestor and the trial sees the arm's workspace exactly as an agent in a feature
+env of that workspace would.
 
 Provisioning and services are not run by the driver; a bench that needs a running stack provisions its trial env with
-the arm's own `winter provision t<rep>` and `winter service up t<rep>`, inside the arm's port band.
+the arm's own `winter provision t<rep>` and `winter service up t<rep>`.
+
+## Calling into an arm
+
+Every `winter` call `lab.py` makes runs from the target workspace's root, with the calling CLI's `WINTER_*` variables
+and virtualenv removed (winter's own rule for nested calls). That way the shim resolves the arm and runs the arm's CLI,
+not the lab's.

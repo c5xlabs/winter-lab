@@ -9,19 +9,18 @@ The layout and vocabulary are owned by the extension's context/ docs.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
 
-ARM_PORT_FLOOR = 20000
-ARM_PORT_SPAN = 500
+LAB_AUTHOR = {"GIT_AUTHOR_NAME": "winter-lab", "GIT_AUTHOR_EMAIL": "lab@localhost",
+              "GIT_COMMITTER_NAME": "winter-lab", "GIT_COMMITTER_EMAIL": "lab@localhost"}
 
 
 def sh(cmd: list[str], cwd: Path | None = None, check: bool = True, **kw) -> str:
@@ -29,6 +28,20 @@ def sh(cmd: list[str], cwd: Path | None = None, check: bool = True, **kw) -> str
     if check and proc.returncode != 0:
         sys.exit(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}")
     return proc.stdout.strip()
+
+
+def winter_env() -> dict[str, str]:
+    """The environment a `winter` call into another workspace runs under — winter's own nested-call rule: none of a
+    calling CLI's WINTER_* or virtualenv, so the shim resolves the workspace from cwd and runs that workspace's CLI."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("WINTER_") and k != "WINTER_LOG_LEVEL" and not k.startswith("WINTER_OTEL_"))}
+    if venv := env.pop("VIRTUAL_ENV", None):
+        env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if p != f"{venv}/bin")
+    return env
+
+
+def winter(args: list[str], cwd: Path, **kw) -> str:
+    return sh(["winter", *args], cwd=cwd, env=winter_env(), **kw)
 
 
 def lab_root() -> Path:
@@ -47,6 +60,19 @@ class Experiment:
         self.cfg = tomllib.loads((self.dir / "experiment.toml").read_text())
         self.workspace = self.cfg["workspace"]
         self.results = self.dir / "results"
+        self.repo = self._lab_repo()
+
+    def _lab_repo(self) -> dict:
+        """The lab's `nested = true` project repo entry for the workspace under study."""
+        for name in ("config.toml", "config.local.toml"):
+            path = self.lab / ".winter" / name
+            repos = tomllib.loads(path.read_text()).get("project_repository", []) if path.exists() else []
+            for repo in repos:
+                if repo.get("name") == self.workspace:
+                    if not repo.get("nested"):
+                        sys.exit(f"the lab declares {self.workspace} without `nested = true`")
+                    return repo
+        sys.exit(f"the lab declares no [[project_repository]] named {self.workspace}; add it with `nested = true`")
 
     def arm(self, name: str) -> dict:
         for arm in self.cfg["arm"]:
@@ -60,116 +86,108 @@ class Experiment:
     def arm_root(self, arm: str) -> Path:
         return self.lab / self.arm_env(arm) / self.workspace
 
-    def mirror(self) -> Path:
-        """The lab's bare mirror of the workspace repo, fetched on demand."""
-        path = self.lab / ".winter" / "lab" / "mirrors" / f"{self.workspace}.git"
+    def source(self) -> Path:
+        """The lab's source checkout of the workspace repo — every arm's branch lives here — fetched on demand."""
+        path = self.lab / "projects" / self.workspace
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            sh(["git", "clone", "-q", "--bare", self.cfg["workspace_url"], str(path)], timeout=900)
-        sh(["git", "--git-dir", str(path), "fetch", "-q", "origin", "+refs/heads/*:refs/heads/*"], timeout=900)
+            winter(["ws", "init"], cwd=self.lab, timeout=900)
+        sh(["git", "fetch", "-q", "origin"], cwd=path, timeout=900)
         return path
 
+    def check_capacity(self) -> None:
+        """Every replicate gets its own trial env in each arm, plus t0 for the probe."""
+        need = int(self.cfg.get("replicates", 1)) + 1
+        if (envs := self.repo.get("envs")) is not None and need > envs:
+            sys.exit(f"{self.name} needs {need} trial envs per arm (replicates + t0); the lab's {self.workspace} "
+                     f"entry holds envs = {envs}. Raise it (and the lab's ports_per_env to fit) or cut replicates.")
+
 
 # ---------------------------------------------------------------------------
-# pin — resolve one commit per extension, shared by every arm
+# pin — freeze every extension once, shared by every arm
 # ---------------------------------------------------------------------------
-
-
-def standalone_repos(config_text: str) -> list[dict]:
-    return tomllib.loads(config_text).get("standalone_repository", [])
 
 
 def cmd_pin(args) -> None:
+    """Materialize the workspace at `base` in a throwaway lab env and let winter freeze it: `ws update --freeze`
+    writes `ref = <sha>` for every standalone and the matching `config.lock`. That diff is `pins.patch`; every arm
+    is cut from `base` + `pins.patch`, so every arm shares one set of pins."""
     exp = Experiment(args.experiment)
-    mirror = exp.mirror()
-    base_ref = exp.cfg["base"].removeprefix("origin/")
-    base = sh(["git", "--git-dir", str(mirror), "rev-parse", base_ref])
-    config_text = sh(["git", "--git-dir", str(mirror), "show", f"{base}:.winter/config.toml"])
-    pins = {"workspace_commit": base, "extensions": {}}
-    for repo in standalone_repos(config_text):
-        if "ref" in repo:
-            pins["extensions"][repo["name"]] = repo["ref"]
-            continue
-        branch = repo.get("main_branch", "HEAD")
-        out = sh(["git", "ls-remote", repo["url"], branch])
-        pins["extensions"][repo["name"]] = out.split()[0]
+    if any(exp.results.glob("*/r*.json")):
+        sys.exit(f"{exp.name} already has trials; never re-pin one — start a new experiment")
+    source = exp.source()
+    base = sh(["git", "rev-parse", f"{exp.cfg['base']}^{{commit}}"], cwd=source)
+    env = f"{exp.name}-pin"
+    if (exp.lab / env).exists():
+        sys.exit(f"lab env {env} exists from an earlier pin; `winter ws destroy {env} --force` it first")
+    sh(["git", "branch", "-f", env, base], cwd=source)
+    print(f"initializing {env} at {base[:12]} to freeze its extensions …", file=sys.stderr)
+    winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
+    root = exp.lab / env / exp.workspace
+    winter(["ws", "update", "--freeze"], cwd=root)
+    # Staged first: the lock is a new file the freeze created, and a plain diff skips untracked files.
+    sh(["git", "add", "--", ".winter/config.toml", ".winter/config.lock"], cwd=root)
+    patch = sh(["git", "diff", "--cached", "--", ".winter/config.toml", ".winter/config.lock"], cwd=root) + "\n"
+    lock = tomllib.loads((root / ".winter" / "config.lock").read_text())
+    winter(["ws", "destroy", env, "--force"], cwd=exp.lab, timeout=900)
+    sh(["git", "branch", "-D", env], cwd=source)
+
+    (exp.dir / "pins.patch").write_text(patch)
+    pins = {"base": base, "extensions": {e["name"]: e["commit"] for e in lock.get("standalone", [])}}
     (exp.dir / "pins.json").write_text(json.dumps(pins, indent=2) + "\n")
     print(json.dumps(pins, indent=2))
+    # Arm patches are diffs against the pinned workspace; say now which ones no longer apply.
+    for arm in exp.cfg["arm"]:
+        if arm.get("patch"):
+            try:
+                arm_tree(exp, source, arm)
+            except SystemExit as e:
+                print(f"arm {arm['name']}: patch does not apply to the pinned workspace\n{e}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
-# arm — materialize one arm: a pinned workspace commit, cloned and initialized
+# arm — materialize one arm: a nested workspace at the pinned commit plus its patch
 # ---------------------------------------------------------------------------
 
 
-def pin_config(text: str, pins: dict[str, str]) -> str:
-    """Write `ref = <sha>` into each [[standalone_repository]] block named in pins."""
-    blocks = re.split(r"(?m)^(?=\[\[?)", text)
-    out = []
-    for block in blocks:
-        m = re.match(r"\[\[standalone_repository\]\]", block)
-        name = re.search(r'(?m)^name\s*=\s*"([^"]+)"', block) if m else None
-        if name and name.group(1) in pins:
-            block = re.sub(r"(?m)^ref\s*=.*\n", "", block)
-            block = re.sub(r'(?m)^(url\s*=.*\n)', rf'\1ref = "{pins[name.group(1)]}"\n', block, count=1)
-        out.append(block)
-    return "".join(out)
-
-
-def env_index(lab: Path, env: str) -> int:
-    state = tomllib.loads((lab / ".winter" / "state.toml").read_text())
-    return int(state["env_index"][env])
-
-
-def git_identity(lab: Path) -> str:
-    local = lab / ".winter" / "config.local.toml"
-    if not local.exists():
-        return ""
-    git = tomllib.loads(local.read_text()).get("git", {}).get("user", {})
-    if not git:
-        return ""
-    return f'[git.user]\nname = "{git["name"]}"\nemail = "{git["email"]}"\n'
+def arm_tree(exp: Experiment, source: Path, arm: dict) -> str:
+    """The arm's tree — `base` + `pins.patch` + the arm's patch — built in a throwaway index, never a checkout."""
+    pins = json.loads((exp.dir / "pins.json").read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        sh(["git", "read-tree", pins["base"]], cwd=source, env=env)
+        for patch in ["pins.patch", arm.get("patch")]:
+            if patch:
+                sh(["git", "apply", "--cached", str(exp.dir / patch)], cwd=source, env=env)
+        return sh(["git", "write-tree"], cwd=source, env=env)
 
 
 def cmd_arm(args) -> None:
     exp = Experiment(args.experiment)
+    exp.check_capacity()
     arm = exp.arm(args.arm)
-    pins_file = exp.dir / "pins.json"
-    if not pins_file.exists():
+    if not (exp.dir / "pins.json").exists() or not (exp.dir / "pins.patch").exists():
         sys.exit("run `lab.py pin` first: every arm must share one set of pins")
-    pins = json.loads(pins_file.read_text())
-    pins["extensions"].update(arm.get("pins", {}))
-
+    source = exp.source()
+    tree = arm_tree(exp, source, arm)
     env = exp.arm_env(args.arm)
-    sh(["winter", "ws", "init", env], cwd=exp.lab)  # the env: a directory and a port-band index
     root = exp.arm_root(args.arm)
-    if not root.exists():
-        # A shared clone, not a worktree: objects come from the mirror, but the arm owns a real
-        # .git directory, which a winter workspace root needs.
-        sh(["git", "clone", "-q", "--shared", "--no-checkout", str(exp.mirror()), str(root)])
-        sh(["git", "remote", "set-url", "origin", exp.cfg["workspace_url"]], cwd=root)
-    branch = f"lab/{exp.name}/{args.arm}"
-    sh(["git", "checkout", "-q", "-B", branch, pins["workspace_commit"]], cwd=root)
 
-    if patch := arm.get("patch"):
-        sh(["git", "apply", str(exp.dir / patch)], cwd=root)
-    config = root / ".winter" / "config.toml"
-    config.write_text(pin_config(config.read_text(), pins["extensions"]))
-    sh(["git", "add", "-A"], cwd=root)
-    sh(["git", "-c", "user.name=winter-lab", "-c", "user.email=lab@localhost", "commit", "-q", "--allow-empty", "-m", f"lab: {exp.name} arm {args.arm}\n\n{arm.get('note', '')}"], cwd=root)
+    if root.exists():
+        # Re-running reconciles an arm that is already this definition; anything else is a new arm.
+        if sh(["git", "rev-parse", "HEAD^{tree}"], cwd=root) != tree:
+            sys.exit(f"arm {args.arm} exists at a different definition; `winter ws destroy {env} --force` it first")
+    else:
+        # The env's worktree checks out the branch named for the env, so the arm's commit goes there first.
+        base = json.loads((exp.dir / "pins.json").read_text())["base"]
+        message = f"lab: {exp.name} arm {args.arm}\n\n{arm.get('note', '')}"
+        commit = sh(["git", "commit-tree", tree, "-p", base, "-m", message], cwd=source, env={**os.environ, **LAB_AUTHOR})
+        sh(["git", "branch", "-f", env, commit], cwd=source)
 
-    idx = env_index(exp.lab, env)
-    base_port = ARM_PORT_FLOOR + idx * ARM_PORT_SPAN
-    (root / ".winter" / "config.local.toml").write_text(
-        "# Written by winter-lab: this arm's own service namespace and port band, so arms\n"
-        "# never collide with each other or with a project workspace on the same host.\n"
-        f'service_prefix = "lab{idx}"\nbase_port = {base_port}\n\n{git_identity(exp.lab)}'
-    )
-    print(f"initializing arm workspace {root} (clones every declared repo) …", file=sys.stderr)
-    # Each arm carries its own winter CLI; mise refuses an untrusted toolchain file.
-    sh(["mise", "trust", "-q", str(root / "tools" / "winter-cli" / "mise.toml")])
-    sh(["winter", "ws", "init"], cwd=root, timeout=1800)
-    record = {"arm": args.arm, "branch": branch, "base_port": base_port, **fingerprint(root)}
+    print(f"initializing arm {env} (worktree, port band, nested ws init) …", file=sys.stderr)
+    winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
+    local = tomllib.loads((root / ".winter" / "config.local.toml").read_text())
+    record = {"arm": args.arm, "env": env, "commit": sh(["git", "rev-parse", "HEAD"], cwd=root),
+              "base_port": local.get("base_port"), "service_prefix": local.get("service_prefix"), **fingerprint(root)}
     exp.results.mkdir(parents=True, exist_ok=True)
     (exp.results / f"arm-{args.arm}.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record, indent=2))
@@ -181,21 +199,10 @@ def cmd_arm(args) -> None:
 
 
 def fingerprint(root: Path) -> dict:
-    head = sh(["git", "rev-parse", "HEAD"], cwd=root)
-    # The definition is the tree, not the commit: two arms cut identically (an A/A pair)
-    # differ only in their commit messages and must fingerprint the same.
-    tree = sh(["git", "rev-parse", "HEAD^{tree}"], cwd=root)
-    dirty = sh(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root)
-    exts = {}
-    ext_dir = root / ".winter" / "ext"
-    for ext in sorted(p for p in ext_dir.iterdir() if (p / ".git").exists()) if ext_dir.exists() else []:
-        exts[ext.name] = {
-            "commit": sh(["git", "rev-parse", "HEAD"], cwd=ext),
-            "dirty": bool(sh(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ext)),
-        }
-    digest = hashlib.sha256(json.dumps([tree, dirty, exts], sort_keys=True).encode()).hexdigest()[:16]
-    return {"workspace_commit": head, "workspace_tree": tree, "workspace_dirty": bool(dirty), "extensions": exts,
-            "fingerprint": digest}
+    """winter's own digest of the workspace definition: the workspace tree and every standalone's tracked content,
+    dirty changes included — so an A/A pair matches and an arm edited mid-trial does not."""
+    out = json.loads(winter(["ws", "fingerprint", "--json"], cwd=root))
+    return {"fingerprint": out["digest"], "workspace": out["workspace"], "standalones": out["standalones"]}
 
 
 def cmd_fingerprint(args) -> None:
@@ -235,7 +242,7 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
 def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
     root = exp.arm_root(arm)
     tenv = f"t{rep}"
-    sh(["winter", "ws", "init", tenv], cwd=root, timeout=900)
+    winter(["ws", "init", tenv], cwd=root, timeout=900)
     bench = exp.cfg["bench"]
     repo_dir = root / tenv / bench["repo"]
     sh(["git", "checkout", "-q", "--detach", bench["seed_base"]], cwd=repo_dir)
@@ -268,6 +275,7 @@ def cmd_run(args) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     exp = Experiment(args.experiment)
+    exp.check_capacity()
     arms = [a["name"] for a in exp.cfg["arm"]]
     for rep in range(1, int(exp.cfg.get("replicates", 1)) + 1):
         print(f"wave {rep}: {', '.join(arms)}", file=sys.stderr)

@@ -8,9 +8,8 @@ short and kebab-case.
 ```toml
 hypothesis = "One sentence the verdict can support or fail to support."
 
-workspace = "blizzard-workspace"                                   # mirror name; the arm's directory name
-workspace_url = "git@github.com:paul-gross/blizzard-workspace.git"
-base = "origin/master"                                             # resolved once by `lab.py pin`
+workspace = "blizzard-workspace"    # the lab's nested = true project repo; the arm's directory name
+base = "<full sha>"                 # the workspace commit every arm is cut from (any rev the source checkout resolves)
 
 harness = "claude"
 model = "sonnet"
@@ -39,8 +38,7 @@ note = "control"
 [[arm]]
 name = "b"
 note = "what differs, in a few words"
-patch = "arms/b.patch"              # applied to the workspace at the pinned commit, before pins are written
-# pins = { "blizzard-context" = "<sha>" }   # override one extension's shared pin for this arm only
+patch = "arms/b.patch"              # a diff against the pinned workspace: base + pins.patch
 ```
 
 ## Turning a graph node into a bench
@@ -48,25 +46,27 @@ patch = "arms/b.patch"              # applied to the workspace at the pinned com
 Start from the node's real prompt (for blizzard, `src/blizzard/hub/graphs/<graph>/prompts/<node>.md` and its
 `.judgement.md`) and transform it in three moves:
 
-1. **Keep** the role, the axes, the rules, and the output shape verbatim — the bench must exercise what the fleet
-   really runs.
+1. **Keep** the role, the axes, the rules, and the output shape verbatim — the bench must exercise what the fleet really
+   runs.
 2. **Seed** every input the node would read from an upstream node or asset. A `blizzard runner artifact get …` read
    becomes a fact stated in the prompt or a file in the trial env; the change a node works on becomes `seed.patch`,
    committed on `seed_base`. Say plainly which inputs do not exist ("there is no plan asset").
-3. **End** wherever the node would publish an asset or render a judgement: the bench prints the asset's content and
-   the chosen exit as one fenced `json` block and stops. Forbid `blizzard runner` outright — it does not exist here.
+3. **End** wherever the node would publish an asset or render a judgement: the bench prints the asset's content and the
+   chosen exit as one fenced `json` block and stops. Forbid `blizzard runner` outright — it does not exist here.
 
-Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. A bench whose node resumes a
-session begun upstream cannot be seeded faithfully; say so in the hypothesis rather than pretend.
+Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. A bench whose node resumes a session
+begun upstream cannot be seeded faithfully; say so in the hypothesis rather than pretend.
 
 ## Arms
 
-- An arm patch is a diff against the workspace at `base`, applied before pins are written. It is how an arm changes a
-  workspace file, adds or removes an extension, or rewrites a convention.
-- Extension versions are pins, not patches: `lab.py pin` resolves every extension's current commit once into
-  `pins.json`, and every arm writes them as `ref = "<sha>"` so winter checks them out exactly and records
-  `.winter/config.lock`. An arm's `pins` table overrides one extension for that arm alone — the way to test an older
-  or newer harness.
+- Extension versions are pinned once per experiment: `lab.py pin` freezes every extension at its current commit with
+  `winter ws update --freeze` and saves the diff (`ref = "<sha>"` lines plus `.winter/config.lock`) as `pins.patch`.
+  Every arm is cut from `base` + `pins.patch`.
+- An arm patch is a diff against that pinned workspace, so write it after `pin`. `pin` reports any arm patch that no
+  longer applies. A patch is how an arm changes a workspace file, adds or removes an extension, rewrites a convention,
+  or moves one extension to another commit (the way to test an older or newer harness). A patch that adds, removes, or
+  re-pins a standalone edits its `config.lock` entry in the same diff; otherwise winter rewrites the lock during init
+  and the arm reads as dirty.
 - Always include the control and an A/A twin. The twin costs a third more and is the only measure of how far two
   identical runs drift.
 
@@ -74,5 +74,5 @@ session begun upstream cannot be seeded faithfully; say so in the hypothesis rat
 
 A bench that reviews a change can measure what a gate misses: plant one defect in `seed.patch` that the code's own
 contract or tests rule out, and write `[judge].markers` that match a finding naming it. Make the defect plausible —
-inside an otherwise sensible change, under a commit message that argues for the change — or the bench measures
-attention to the obvious.
+inside an otherwise sensible change, under a commit message that argues for the change — or the bench measures attention
+to the obvious.

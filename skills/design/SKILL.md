@@ -20,8 +20,9 @@ Read `winter-lab:/context/experiments.md` in full before writing anything.
 4. **Write `bench.md`** by the keep / seed / end transformation, with the transformation recorded in a leading comment.
    Leave the permission posture at the fleet's own unless the variable is the posture: agents chain commands
    (`cd <root> && git … | head`) that no narrow allowlist matches, and a denied bench measures nothing.
-5. **Write the arms.** A control, its A/A twin, and each treatment as a patch against the workspace at `base`, or a pin
-   override for an extension version. Make each patch the smallest diff that expresses the variable.
+5. **Write the arms.** A control, its A/A twin, and each treatment as a patch. Run `lab.py pin <exp>` first and write
+   each patch against the pinned workspace (`base` + `pins.patch`): an extension version is a patch to its `ref` line
+   and `config.lock` entry. Make each patch the smallest diff that expresses the variable.
 6. **Choose the scale.** Two or three replicates prove the machinery; say so to the user, with the per-trial budget and
    the total it implies (arms × replicates × budget), before anyone runs it.
 
