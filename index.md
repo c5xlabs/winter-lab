@@ -42,18 +42,23 @@ lab-workspace/                          the lab (a winter workspace)
 - Never edit an arm workspace by hand. A change to what an arm is goes in its patch, and the arm is re-materialized.
 - Never read a winner off a verdict without an A/A twin and enough replicates for the difference to clear the twin's
   drift.
+- Name a model by its full ID and check every trial's `models` agrees; never read cost off `total_cost_usd` without
+  checking it against tokens (`context/models-and-cost.md`).
+- Before designing an experiment, read the lab notebook, `experiments/README.md` in the lab: what has run, what it
+  taught, and the backlog.
 
 ## Routing
 
-| Read                                               | When…                                                                                 |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| [context/experiments.md](./context/experiments.md) | …designing an experiment — `experiment.toml`, turning a graph node into a bench, arms |
-| [context/topology.md](./context/topology.md)       | …materializing or debugging arms — nested repos, pins, port bands, teardown           |
-| [context/isolation.md](./context/isolation.md)     | …proving a trial measures only its arm — leak probe, tamper check, sealing            |
-| [context/verdict.md](./context/verdict.md)         | …reading results and deciding what they support                                       |
-| [`design` skill](./skills/design/SKILL.md)         | …turning a hypothesis into an experiment folder                                       |
-| [`run` skill](./skills/run/SKILL.md)               | …pinning, materializing, probing, and running an experiment                           |
-| [`verdict` skill](./skills/verdict/SKILL.md)       | …judging an experiment's trials                                                       |
+| Read                                                       | When…                                                                                 |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| [context/experiments.md](./context/experiments.md)         | …designing an experiment — `experiment.toml`, turning a graph node into a bench, arms |
+| [context/topology.md](./context/topology.md)               | …materializing or debugging arms — nested repos, pins, port bands, teardown           |
+| [context/isolation.md](./context/isolation.md)             | …proving a trial measures only its arm — leak probe, tamper check, sealing            |
+| [context/verdict.md](./context/verdict.md)                 | …reading results and deciding what they support                                       |
+| [context/models-and-cost.md](./context/models-and-cost.md) | …choosing a model, pricing trials, or setting the prompt-cache lifetime               |
+| [`design` skill](./skills/design/SKILL.md)                 | …turning a hypothesis into an experiment folder                                       |
+| [`run` skill](./skills/run/SKILL.md)                       | …pinning, materializing, probing, and running an experiment                           |
+| [`verdict` skill](./skills/verdict/SKILL.md)               | …judging an experiment's trials                                                       |
 
 The driver is `scripts/lab.py` (`pin`, `arm`, `fingerprint`, `probe`, `trial`, `run`, `verdict`); run it from the lab
 root as `python3 .winter/ext/lab/scripts/lab.py <command> <experiment> …`.

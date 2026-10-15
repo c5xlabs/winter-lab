@@ -312,7 +312,8 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     trial_dir = trial_dir or prepare_trial_env(exp, arm, rep)
     bench = exp.cfg["bench"]
     prompt = (exp.dir / bench["prompt"]).read_text()
-    prompt = prompt.replace("{{trial_env}}", trial_dir.name).replace("{{seed_base}}", bench["seed_base"])
+    prompt = (prompt.replace("{{trial_dir}}", str(trial_dir)).replace("{{trial_env}}", trial_dir.name)
+              .replace("{{seed_base}}", bench["seed_base"]))
 
     before = fingerprint(root)
     started = time.time()

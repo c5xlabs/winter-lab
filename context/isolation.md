@@ -43,6 +43,12 @@ content and every standalone's, uncommitted changes included. A trial that chang
 convention, an extension pulled mid-run) records `tampered: true` and the verdict excludes it. Trial envs and project
 repos are outside the fingerprint by design: the bench is allowed to work there.
 
+## Arm names in paths — open
+
+The arm's env directory is `<exp>-<arm>`, so a trial session working in `…/review-harness-ablation-3-b/…` can read the
+experiment's name and its arm letter off its own working directory, and agents do `cd` to absolute paths. Name arm envs
+opaquely (a short digest per arm) before a bench whose agent might act on what the path says.
+
 ## Sealing — open
 
 A trial env's repos are worktrees of the arm's source checkouts, which were cloned from origin and carry every ref —

@@ -6,10 +6,10 @@ catch, and mean findings, cost, turns, and seconds.
 
 ## What a verdict supports
 
-- **The A/A twin is the ruler.** The control and its twin are the same definition; any difference between them is
-  noise. A difference between control and treatment smaller than the twin's is not a difference.
-- **Small counts measure the machinery.** Two replicates per arm show the experiment runs end to end; they cannot show
-  a 2-of-2 against 1-of-2 is real. Before reading a winner, raise `replicates` until the interval around the treatment's
+- **The A/A twin is the ruler.** The control and its twin are the same definition; any difference between them is noise.
+  A difference between control and treatment smaller than the twin's is not a difference.
+- **Small counts measure the machinery.** Two replicates per arm show the experiment runs end to end; they cannot show a
+  2-of-2 against 1-of-2 is real. Before reading a winner, raise `replicates` until the interval around the treatment's
   rate excludes the control's.
 - **Report cost beside quality, never folded in.** "As good at half the cost" is the engineer's decision to make with
   both numbers in view.

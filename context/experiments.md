@@ -12,7 +12,7 @@ workspace = "blizzard-workspace"    # the lab's nested = true project repo; the 
 base = "<full sha>"                 # the workspace commit every arm is cut from (any rev the source checkout resolves)
 
 harness = "claude"
-model = "sonnet"
+model = "claude-sonnet-5-5"        # a full ID, never an alias — see models-and-cost.md
 budget_usd_per_trial = 1.50                                        # the harness stops itself here
 replicates = 2                                                     # waves; each wave runs every arm once
 # setting_sources = "project,local"                                # default: user settings never reach a trial
@@ -20,7 +20,7 @@ replicates = 2                                                     # waves; each
 # permission_mode = "bypassPermissions"                            # default: the fleet workers' own posture
 
 [bench]
-prompt = "bench.md"                 # the transformed node prompt; {{trial_env}} and {{seed_base}} are substituted
+prompt = "bench.md"                 # the transformed node prompt; {{trial_dir}}, {{trial_env}}, {{seed_base}} substituted
 repo = "blizzard"                   # the arm's project repo the seed lands in
 seed_base = "<full sha>"            # the commit the trial env's repo is reset to before seeding
 seed = "seed.patch"                 # applied and committed as the change the bench works on
@@ -53,6 +53,12 @@ Start from the node's real prompt (for blizzard, `src/blizzard/hub/graphs/<graph
    committed on `seed_base`. Say plainly which inputs do not exist ("there is no plan asset").
 3. **End** wherever the node would publish an asset or render a judgement: the bench prints the asset's content and the
    chosen exit as one fenced `json` block and stops. Forbid `blizzard runner` outright — it does not exist here.
+
+Point the bench at its target by absolute path, `{{trial_dir}}/<repo>`: given a relative `git -C <repo> …`, an agent
+will sometimes `cd ..` first. In review-harness-ablation-3 and -4, reviewers in every arm, the control included, ran the
+bench's `git -C blizzard show HEAD` from the wrong directory, landed on the arm workspace's own HEAD, and spent extra
+turns finding the seeded repo. A wandering trial costs more and is noisier, and it hides a real effect if the treatment
+changes how well the agent finds its way.
 
 Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. A bench whose node resumes a session
 begun upstream cannot be seeded faithfully; say so in the hypothesis rather than pretend.
