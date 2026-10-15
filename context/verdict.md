@@ -1,8 +1,8 @@
 # Reading a verdict
 
 `lab.py verdict <exp>` reads every `results/<arm>/r<rep>.json` and writes `results/verdict.md`: per arm, trials run,
-trials valid (not errored, not tampered), how many the judge scored as a catch, and mean findings, cost, turns, and
-seconds.
+trials valid (not errored, not tampered), how many were off target, how many on-target trials the judge scored as a
+catch, and mean findings, cost, turns, and seconds.
 
 ## What a verdict supports
 
@@ -15,6 +15,13 @@ seconds.
   both numbers in view.
 - **Read the end states, not only the score.** A marker judge counts words; open a few `result` texts per arm and
   confirm a catch is a catch.
+
+## Off-target trials
+
+A valid trial whose every finding is anchored outside the files `seed.patch` changes reviewed something other than the
+seeded change. It is counted apart, and its miss is not scored as a miss of the defect. Read its transcript: an arm that
+loses its way more often may be the treatment's real effect, or the bench may be leaving the trial something else to
+review.
 
 ## When the judge is not enough
 

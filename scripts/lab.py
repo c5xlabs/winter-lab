@@ -178,9 +178,10 @@ def cmd_arm(args) -> None:
             sys.exit(f"arm {args.arm} exists at a different definition; `winter ws destroy {env} --force` it first")
     else:
         # The env's worktree checks out the branch named for the env, so the arm's commit goes there first.
-        base = json.loads((exp.dir / "pins.json").read_text())["base"]
-        message = f"lab: {exp.name} arm {args.arm}\n\n{arm.get('note', '')}"
-        commit = sh(["git", "commit-tree", tree, "-p", base, "-m", message], cwd=source, env={**os.environ, **LAB_AUTHOR})
+        # A trial env lives inside the arm's worktree, so `git show HEAD` there shows this commit: it has no parent
+        # and every arm's carries the same message, or a trial could read its arm's treatment off its own HEAD.
+        message = "workspace\n"
+        commit = sh(["git", "commit-tree", tree, "-m", message], cwd=source, env={**os.environ, **LAB_AUTHOR})
         sh(["git", "branch", "-f", env, commit], cwd=source)
 
     print(f"initializing arm {env} (worktree, port band, nested ws init) …", file=sys.stderr)
@@ -220,7 +221,8 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
     cmd = [
         "claude", "-p", prompt,
         "--model", cfg["model"],
-        "--output-format", "json",
+        # The whole session, one event per line: every tool call a trial made is kept beside its record.
+        "--output-format", "stream-json", "--verbose",
         "--max-budget-usd", str(cfg.get("budget_usd_per_trial", 1.0)),
         # Default to the posture the fleet's own workers run under, so the bench measures the node as it
         # really runs; the tamper check, not a permission prompt, is what guards the arm.
@@ -237,6 +239,18 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
     if exp.cfg.get("isolate_lab_context", True):
         cmd += ["--settings", json.dumps({"claudeMdExcludes": excludes})]
     return cmd
+
+
+def session_payload(stdout: str) -> dict | None:
+    """The session's closing `result` event from a stream-json transcript — cost, turns, denials, final text."""
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return event
+    return None
 
 
 def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
@@ -307,10 +321,9 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     elapsed = time.time() - started
     after = fingerprint(root)
 
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        payload = {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
+    transcript = out_dir / f"r{rep}.transcript.jsonl"
+    transcript.write_text(proc.stdout)
+    payload = session_payload(proc.stdout) or {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
     result_text = payload.get("result", "") or ""
     record = {
         "experiment": exp.name,
@@ -324,6 +337,7 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "permission_denials": len(payload.get("permission_denials") or []),
         "duration_s": round(elapsed, 1),
         "usage": payload.get("usage"),
+        "transcript": transcript.name,
         "fingerprint_before": before["fingerprint"],
         "fingerprint_after": after["fingerprint"],
         "tampered": before["fingerprint"] != after["fingerprint"],
@@ -353,7 +367,7 @@ def cmd_probe(args) -> None:
         i = cmd.index("--settings")
         del cmd[i : i + 2]
     proc = subprocess.run(cmd, cwd=trial_dir, text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
-    payload = json.loads(proc.stdout)
+    payload = session_payload(proc.stdout) or {}
     loaded = re.findall(r"(/[^\s`'\"]+\.md)", payload.get("result", ""))
     arm_root = str(exp.arm_root(args.arm))
     leaked = [p for p in loaded if not p.startswith(arm_root + "/")]
@@ -374,6 +388,19 @@ def judge(exp: Experiment, record: dict) -> bool | None:
     return all(re.search(m, haystack, re.I | re.S) for m in j["markers"])
 
 
+def seed_files(exp: Experiment) -> list[str]:
+    seed = exp.cfg["bench"].get("seed")
+    return re.findall(r"(?m)^\+\+\+ b/(\S+)", (exp.dir / seed).read_text()) if seed else []
+
+
+def off_target(exp: Experiment, record: dict) -> bool:
+    """A trial whose every finding is anchored outside the files the seed changed reviewed something other than the
+    seeded change — its arm's own workspace, another repo. It is valid, but its miss is not a miss of the defect."""
+    files = seed_files(exp)
+    anchors = [str(f.get("anchor", "")) for f in (record.get("end_state") or {}).get("findings", [])]
+    return bool(files and anchors) and not any(f in a for a in anchors for f in files)
+
+
 def mean(xs: list[float]) -> float | None:
     xs = [x for x in xs if x is not None]
     return sum(xs) / len(xs) if xs else None
@@ -392,6 +419,7 @@ def cmd_verdict(args) -> None:
         # must not be scored as a miss.
         valid = [r for r in records if not r["is_error"] and not r["tampered"] and r["end_state"] is not None]
         caught = [judge(exp, r) for r in valid]
+        stray = [off_target(exp, r) for r in valid]
         rows.append({
             "arm": arm["name"],
             "note": arm.get("note", ""),
@@ -399,7 +427,9 @@ def cmd_verdict(args) -> None:
             "valid": len(valid),
             "tampered": sum(r["tampered"] for r in records),
             "no_end": sum(r["end_state"] is None and not r["is_error"] for r in records),
-            "caught": sum(bool(c) for c in caught),
+            "caught": sum(bool(c) for c, o in zip(caught, stray) if not o),
+            "on_target": len(valid) - sum(stray),
+            "off_target": sum(stray),
             "cost": mean([r["cost_usd"] for r in valid]),
             "turns": mean([r["num_turns"] for r in valid]),
             "secs": mean([r["duration_s"] for r in valid]),
@@ -410,18 +440,23 @@ def cmd_verdict(args) -> None:
         "",
         f"Hypothesis: {exp.cfg['hypothesis']}",
         "",
-        "| Arm | What differs | Trials | Valid | Tampered | No end state | Caught seeded defect | Mean findings | Mean cost $ | Mean turns | Mean secs |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Arm | What differs | Trials | Valid | Tampered | No end state | Off target | Caught seeded defect (of on-target) "
+        "| Mean findings | Mean cost $ | Mean turns | Mean secs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} | {r['caught']}/{r['valid']} "
+            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} | {r['off_target']} "
+            f"| {r['caught']}/{r['on_target']} "
             f"| {fmt(r['findings'], '.1f')} | {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
         )
     lines += [
         "",
         "Counts this small measure the machinery, not the hypothesis: a difference smaller than the drift between "
         "two runs of the control is not a difference. Add replicates (and an A/A control twin) before reading a winner.",
+        "",
+        "An off-target trial anchored every finding outside the files the seed changed: it reviewed something else. "
+        "Read its transcript before deciding whether that is the treatment's effect or the bench's flaw.",
     ]
     text = "\n".join(lines) + "\n"
     (exp.results / "verdict.md").write_text(text)

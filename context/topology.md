@@ -35,8 +35,9 @@ Because the pins live in the experiment folder, an arm can be rebuilt on any mac
 ## Arms are nested workspaces in lab envs
 
 `lab.py arm` builds the arm's tree — `base` + `pins.patch` + the arm's patch — in a throwaway index, commits it as the
-lab, and points the branch named for the env (`<exp>-<arm>`) at that commit. Then `winter ws init <exp>-<arm>` does the
-rest, because winter checks out an existing env-named branch:
+lab (a parentless commit with the same neutral message in every arm; see
+[isolation.md — Arm identity](./isolation.md#arm-identity)), and points the branch named for the env (`<exp>-<arm>`) at
+that commit. Then `winter ws init <exp>-<arm>` does the rest, because winter checks out an existing env-named branch:
 
 1. The env's worktree `<exp>-<arm>/<workspace>/` on that branch — a linked git worktree, whose exclude blocks winter
    keeps to that worktree alone.

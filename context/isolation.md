@@ -1,7 +1,7 @@
 # Isolation
 
-A trial measures its arm only if nothing else reaches the session and the arm is the same before and after. Three checks
-own that; one gap remains open.
+A trial measures its arm only if nothing else reaches the session, nothing in the session tells it which arm it is in,
+and the arm is the same before and after. Four checks own that; one gap remains open.
 
 ## Context leaks — the probe
 
@@ -19,6 +19,22 @@ primes every arm alike — keep the lab host's free of one.
 `lab.py probe <exp> <arm>` asks a session in a trial env to list every instruction file it loaded and reports any path
 outside the arm. Run it once per experiment before the first wave, and again whenever the harness or the lab changes;
 `--no-isolation` shows what the exclusions are removing.
+
+## Arm identity
+
+A trial must not be able to tell which arm it is in. Every trial env sits inside its arm's worktree, so a
+`git show
+HEAD` run anywhere outside the bench repo shows the arm's own commit. Measured in review-harness-ablation-2:
+when that commit was the arm's patch on top of `base`, under a message naming the treatment, two of three trials of the
+ablation arm reviewed it instead of the seeded change. So each arm is one parentless commit, `workspace`, identical in
+every arm but for its tree: no diff to read and no message naming the treatment. The workspace's history is not in an
+arm.
+
+## Transcripts
+
+Every trial runs with `--output-format stream-json` and keeps the whole session — every tool call and its output — in
+`results/<arm>/r<rep>.transcript.jsonl` beside its record. When a trial goes somewhere unexpected, read the transcript
+to find out why instead of guessing from its end state.
 
 ## Tamper check
 
