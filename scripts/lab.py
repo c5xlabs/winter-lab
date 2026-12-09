@@ -21,8 +21,12 @@ import time
 import tomllib
 from pathlib import Path
 
-LAB_AUTHOR = {"GIT_AUTHOR_NAME": "winter", "GIT_AUTHOR_EMAIL": "winter@localhost",
-              "GIT_COMMITTER_NAME": "winter", "GIT_COMMITTER_EMAIL": "winter@localhost"}
+LAB_AUTHOR = {
+    "GIT_AUTHOR_NAME": "winter",
+    "GIT_AUTHOR_EMAIL": "winter@localhost",
+    "GIT_COMMITTER_NAME": "winter",
+    "GIT_COMMITTER_EMAIL": "winter@localhost",
+}
 
 
 def sh(cmd: list[str], cwd: Path | None = None, check: bool = True, **kw) -> str:
@@ -35,8 +39,11 @@ def sh(cmd: list[str], cwd: Path | None = None, check: bool = True, **kw) -> str
 def winter_env() -> dict[str, str]:
     """The environment a `winter` call into another workspace runs under — winter's own nested-call rule: none of a
     calling CLI's WINTER_* or virtualenv, so the shim resolves the workspace from cwd and runs that workspace's CLI."""
-    env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("WINTER_") and k != "WINTER_LOG_LEVEL" and not k.startswith("WINTER_OTEL_"))}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not (k.startswith("WINTER_") and k != "WINTER_LOG_LEVEL" and not k.startswith("WINTER_OTEL_"))
+    }
     if venv := env.pop("VIRTUAL_ENV", None):
         env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if p != f"{venv}/bin")
     return env
@@ -131,12 +138,16 @@ class Experiment:
         """An arm's trial records, by replicate, each with the directory holding its files."""
         cell = self.cell(arm)
         paths = [p for p in cell.glob("*.json") if p.stem.removeprefix("r").isdigit()]
-        return [(p.parent, json.loads(p.read_text())) for p in sorted(paths, key=lambda p: int(p.stem.removeprefix("r")))]
+        return [
+            (p.parent, json.loads(p.read_text())) for p in sorted(paths, key=lambda p: int(p.stem.removeprefix("r")))
+        ]
 
     def check_factors(self) -> None:
         if not self.factors:
-            sys.exit(f"{self.name} declares no `factors`; every experiment names the factors its results are laid out by "
-                     "(winter-lab:/context/rules.md#lab:declared-factors)")
+            sys.exit(
+                f"{self.name} declares no `factors`; every experiment names the factors its results are laid out by "
+                "(winter-lab:/context/rules.md#lab:declared-factors)"
+            )
         cells = {}
         for a in self.cfg["arm"]:
             cell = self.cell(a["name"])
@@ -159,8 +170,10 @@ class Experiment:
         """Every replicate gets its own trial env in each arm, plus t0 for the probe."""
         need = int(self.cfg.get("replicates", 1)) + 1
         if (envs := self.repo.get("envs")) is not None and need > envs:
-            sys.exit(f"{self.name} needs {need} trial envs per arm (replicates + t0); the lab's {self.workspace} "
-                     f"entry holds envs = {envs}. Raise it (and the lab's ports_per_env to fit) or cut replicates.")
+            sys.exit(
+                f"{self.name} needs {need} trial envs per arm (replicates + t0); the lab's {self.workspace} "
+                f"entry holds envs = {envs}. Raise it (and the lab's ports_per_env to fit) or cut replicates."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -263,11 +276,22 @@ def arm_tree(exp: Experiment, source: Path, arm: dict) -> str:
                 sys.exit(f"arm {arm['name']} asks for {name} variant {variant!r}; [[repo]] declares {sorted(variants)}")
             url, commit = variants[variant]
             for path, kind in ((".winter/config.toml", "standalone_repository"), (".winter/config.lock", "standalone")):
-                text = subprocess.run(["git", "show", f":{path}"], cwd=source, env=env, text=True,
-                                      capture_output=True, check=True).stdout
-                fields = {"url": url, "ref": commit} if kind == "standalone_repository" else {"ref": commit, "commit": commit}
-                blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=source, input=set_toml_block(
-                    text, kind, name, fields), text=True, capture_output=True, check=True).stdout.strip()
+                text = subprocess.run(
+                    ["git", "show", f":{path}"], cwd=source, env=env, text=True, capture_output=True, check=True
+                ).stdout
+                fields = (
+                    {"url": url, "ref": commit}
+                    if kind == "standalone_repository"
+                    else {"ref": commit, "commit": commit}
+                )
+                blob = subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    cwd=source,
+                    input=set_toml_block(text, kind, name, fields),
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                ).stdout.strip()
                 sh(["git", "update-index", "--cacheinfo", f"100644,{blob},{path}"], cwd=source, env=env)
         return sh(["git", "write-tree"], cwd=source, env=env)
 
@@ -290,7 +314,11 @@ def set_toml_block(text: str, table: str, name: str, fields: dict[str, str]) -> 
 
 
 # Every lab-local commit carries this identity and instant, so a variant's sha depends on its tree alone.
-LOCAL_COMMIT = {**LAB_AUTHOR, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+0000", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+0000"}
+LOCAL_COMMIT = {
+    **LAB_AUTHOR,
+    "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+0000",
+    "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+0000",
+}
 
 
 def build_local_repos(exp: Experiment) -> dict[str, dict[str, tuple[str, str]]]:
@@ -329,8 +357,10 @@ def build_local_repos(exp: Experiment) -> dict[str, dict[str, tuple[str, str]]]:
                 tree = sh(["git", "write-tree"], cwd=cache, env=env)
             commit = sh(["git", "commit-tree", tree, "-m", name], cwd=cache, env={**os.environ, **LOCAL_COMMIT})
             if (want := recorded.get(name, {}).get(variant)) and want != commit:
-                sys.exit(f"{name} variant {variant} rebuilt as {commit[:12]}, recorded {want[:12]}: its patch or the "
-                         "pin changed; an experiment with trials never changes either")
+                sys.exit(
+                    f"{name} variant {variant} rebuilt as {commit[:12]}, recorded {want[:12]}: its patch or the "
+                    "pin changed; an experiment with trials never changes either"
+                )
             digest = hashlib.sha256(f"{exp.name}/{name}/{variant}".encode()).hexdigest()[:10]
             bare = exp.lab / ".winter" / "lab" / "repos" / digest / f"{name}.git"
             if not bare.exists():
@@ -347,8 +377,12 @@ def build_local_repos(exp: Experiment) -> dict[str, dict[str, tuple[str, str]]]:
 def cmd_repos(args) -> None:
     """Build every `[[repo]]` variant the experiment declares and print its sha and lab-local url."""
     exp = Experiment(args.experiment)
-    print(json.dumps({n: {v: {"url": u, "sha": c} for v, (u, c) in vs.items()}
-                      for n, vs in build_local_repos(exp).items()}, indent=2))
+    print(
+        json.dumps(
+            {n: {v: {"url": u, "sha": c} for v, (u, c) in vs.items()} for n, vs in build_local_repos(exp).items()},
+            indent=2,
+        )
+    )
 
 
 def cmd_arm(args) -> None:
@@ -381,8 +415,14 @@ def cmd_arm(args) -> None:
     if exp.cfg["bench"].get("as_of"):
         seal_arm(exp, args.arm)
     local = tomllib.loads((root / ".winter" / "config.local.toml").read_text())
-    record = {"arm": args.arm, "env": env, "commit": sh(["git", "rev-parse", "HEAD"], cwd=root),
-              "base_port": local.get("base_port"), "service_prefix": local.get("service_prefix"), **fingerprint(root)}
+    record = {
+        "arm": args.arm,
+        "env": env,
+        "commit": sh(["git", "rev-parse", "HEAD"], cwd=root),
+        "base_port": local.get("base_port"),
+        "service_prefix": local.get("service_prefix"),
+        **fingerprint(root),
+    }
     exp.results.mkdir(parents=True, exist_ok=True)
     (exp.results / f"arm-{args.arm}.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record, indent=2))
@@ -443,7 +483,9 @@ def seal_arm(exp: Experiment, arm: str) -> None:
     bench = exp.cfg["bench"]
     root = exp.arm_root(arm)
     sealed = exp.lab / exp.arm_env(arm) / "sealed"
-    repos = [(p, bench["seed_base"] if p.name == bench["repo"] else None) for p in sorted((root / "projects").iterdir())]
+    repos = [
+        (p, bench["seed_base"] if p.name == bench["repo"] else None) for p in sorted((root / "projects").iterdir())
+    ]
     repos += [(p, "HEAD") for p in sorted((root / ".winter" / "ext").iterdir())]
     for repo, cut in repos:
         if not (repo / ".git").exists():
@@ -451,9 +493,11 @@ def seal_arm(exp: Experiment, arm: str) -> None:
         cut = sh(["git", "rev-parse", f"{cut or as_of_commit(repo, bench['as_of'])}^{{commit}}"], cwd=repo)
         seal_repo(repo, cut, sealed / f"{repo.parent.name}-{repo.name}.git")
         later = sh(["git", "log", "--all", "--oneline", f"--since={bench['as_of']}"], cwd=repo)
-        print(f"  sealed {repo.relative_to(root)} at {cut[:10]}"
-              + (f" — {len(later.splitlines())} commits dated after as_of remain reachable" if later else ""),
-              file=sys.stderr)
+        print(
+            f"  sealed {repo.relative_to(root)} at {cut[:10]}"
+            + (f" — {len(later.splitlines())} commits dated after as_of remain reachable" if later else ""),
+            file=sys.stderr,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -488,21 +532,37 @@ def harness_cmd(exp: Experiment, arm: str, prompt: str) -> list[str]:
     model, effort = exp.setting(arm, "model"), exp.setting(arm, "effort")
     if exp.setting(arm, "harness", "claude") == "opencode":
         # A private server, so the trial's environment reaches it; effort is OpenCode's model variant.
-        return ["opencode", "run", "--standalone", "--auto", "--format", "json",
-                "--model", model + (f"#{effort}" if effort else ""), prompt]
+        return [
+            "opencode",
+            "run",
+            "--standalone",
+            "--auto",
+            "--format",
+            "json",
+            "--model",
+            model + (f"#{effort}" if effort else ""),
+            prompt,
+        ]
     cfg = exp.cfg
     cmd = [
-        "claude", "-p", prompt,
-        "--model", model,
+        "claude",
+        "-p",
+        prompt,
+        "--model",
+        model,
         # The whole session, one event per line: every tool call a trial made is kept beside its record.
-        "--output-format", "stream-json", "--verbose",
+        "--output-format",
+        "stream-json",
+        "--verbose",
         # Default to the posture the fleet's own workers run under, so the bench measures the node as it
         # really runs; the tamper check, not a permission prompt, is what guards the arm.
-        "--permission-mode", cfg.get("permission_mode", "bypassPermissions"),
+        "--permission-mode",
+        cfg.get("permission_mode", "bypassPermissions"),
         # Sessions persist, as a fleet worker's do, so usage tooling that reads the session store counts trial spend.
         # User-level settings carry plugins and hooks that would prime every arm alike but
         # are not part of any arm's definition; trials load only the arm's own settings.
-        "--setting-sources", cfg.get("setting_sources", "project,local"),
+        "--setting-sources",
+        cfg.get("setting_sources", "project,local"),
     ]
     if budget := cfg.get("budget_usd_per_trial"):
         # Claude Code puts the budget in the model's context ("USD budget: $0/$5"), and a session that sees one
@@ -545,7 +605,9 @@ def opencode_payload(stdout: str, prices: dict) -> dict | None:
     rows = db.execute(
         "with recursive t(id) as (select ? union select s.id from session_v2 s join t on s.parent_id = t.id) "
         "select s.model, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write "
-        "from session_v2 s join t using (id)", (events[0]["sessionID"],)).fetchall()
+        "from session_v2 s join t using (id)",
+        (events[0]["sessionID"],),
+    ).fetchall()
     db.close()
     usage: dict[str, dict] = {}
     for raw, *tokens in rows:
@@ -555,10 +617,16 @@ def opencode_payload(stdout: str, prices: dict) -> dict | None:
         for key, n in zip(total, tokens):
             total[key] += n
     cost, unpriced = price_opencode(usage, prices)
-    return {"result": text, "is_error": any(e.get("type") == "error" for e in events) and not end_state(text),
-            "total_cost_usd": cost, "unpriced_models": unpriced,
-            "num_turns": sum(e.get("type") == "step_finish" for e in events),
-            "modelUsage": usage, "segments": 1, "subagents": len(rows) - 1}
+    return {
+        "result": text,
+        "is_error": any(e.get("type") == "error" for e in events) and not end_state(text),
+        "total_cost_usd": cost,
+        "unpriced_models": unpriced,
+        "num_turns": sum(e.get("type") == "step_finish" for e in events),
+        "modelUsage": usage,
+        "segments": 1,
+        "subagents": len(rows) - 1,
+    }
 
 
 def price_opencode(usage: dict[str, dict], prices: dict) -> tuple[float | None, list[str]]:
@@ -570,8 +638,12 @@ def price_opencode(usage: dict[str, dict], prices: dict) -> tuple[float | None, 
         if (p := prices.get(name)) is None:
             unpriced.append(name)
             continue
-        cost += (t["input"] * p["input"] + t["cache_read"] * p["cache_read"] + t["cache_write"] * p["cache_write"]
-                 + (t["output"] + t["reasoning"]) * p["output"]) / 1e6
+        cost += (
+            t["input"] * p["input"]
+            + t["cache_read"] * p["cache_read"]
+            + t["cache_write"] * p["cache_write"]
+            + (t["output"] + t["reasoning"]) * p["output"]
+        ) / 1e6
     return (None if len(unpriced) == len(usage) else cost), unpriced
 
 
@@ -591,9 +663,15 @@ def session_payload(stdout: str) -> dict | None:
         return None
     # A wake after the end state (a background task finishing, a scheduled wakeup) closes with its own short text, so
     # the result text is the newest one that carries an end state, or the last.
-    text = next((r.get("result") for r in reversed(results) if end_state(r.get("result") or "")), results[-1].get("result"))
-    return {**results[-1], "result": text, "num_turns": sum(r.get("num_turns") or 0 for r in results),
-            "segments": len(results)}
+    text = next(
+        (r.get("result") for r in reversed(results) if end_state(r.get("result") or "")), results[-1].get("result")
+    )
+    return {
+        **results[-1],
+        "result": text,
+        "num_turns": sum(r.get("num_turns") or 0 for r in results),
+        "segments": len(results),
+    }
 
 
 def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
@@ -608,9 +686,23 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
         # --index: a seed may add files, which `commit -a` alone leaves out.
         sh(["git", "apply", "--index", str(exp.dir / seed)], cwd=repo_dir)
         # The seeded commit is the change the trial reads first; its author must look like any worker's.
-        name, email = re.fullmatch(r"(.+?)\s*<(.+)>", bench.get("seed_author", "blizzard-worker <worker@localhost>")).groups()
-        sh(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q", "-am",
-            bench.get("seed_message", "seeded change under review")], cwd=repo_dir)
+        name, email = re.fullmatch(
+            r"(.+?)\s*<(.+)>", bench.get("seed_author", "blizzard-worker <worker@localhost>")
+        ).groups()
+        sh(
+            [
+                "git",
+                "-c",
+                f"user.name={name}",
+                "-c",
+                f"user.email={email}",
+                "commit",
+                "-q",
+                "-am",
+                bench.get("seed_message", "seeded change under review"),
+            ],
+            cwd=repo_dir,
+        )
     # What the fleet's provisioning would have done before a worker arrived (install dependencies), done outside the
     # measured session so no arm spends its budget on it.
     for cmd in bench.get("setup", []):
@@ -669,8 +761,11 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     # An arm may carry its own bench prompt (`[[arm]] prompt = "…"`), for an experiment whose variable is the prompt.
     arm_prompt = next((a.get("prompt") for a in exp.cfg["arm"] if a["name"] == arm), None)
     prompt = re.sub(r"<!--.*?-->\s*", "", (exp.dir / (arm_prompt or bench["prompt"])).read_text(), flags=re.S)
-    prompt = (prompt.replace("{{trial_dir}}", str(trial_dir)).replace("{{trial_env}}", trial_dir.name)
-              .replace("{{seed_base}}", bench["seed_base"]))
+    prompt = (
+        prompt.replace("{{trial_dir}}", str(trial_dir))
+        .replace("{{trial_env}}", trial_dir.name)
+        .replace("{{seed_base}}", bench["seed_base"])
+    )
     if work_item := bench.get("work_item"):
         prompt = prompt.replace("{{work_item}}", Path(work_item).read_text().strip())
 
@@ -692,8 +787,15 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     try:
         # A fleet worker starts at the workspace root, never inside its feature env; the bench names the trial env by
         # absolute path.
-        proc = subprocess.run(harness_cmd(exp, arm, prompt), cwd=root, text=True, capture_output=True, env=env,
-                              timeout=int(exp.cfg.get("timeout_s", 1800)), stdin=subprocess.DEVNULL)
+        proc = subprocess.run(
+            harness_cmd(exp, arm, prompt),
+            cwd=root,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=int(exp.cfg.get("timeout_s", 1800)),
+            stdin=subprocess.DEVNULL,
+        )
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
         proc = subprocess.CompletedProcess(e.cmd, -9, out, "timed out")
@@ -706,8 +808,12 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     # The prompt as sent, placeholders filled: neither harness's transcript records it.
     (out_dir / f"{stem}.prompt.md").write_text(prompt)
     export = write_opencode_export(transcript, proc.stdout) if opencode else None
-    graded = grade_tests(exp, trial_dir / bench["repo"], out_dir, rep) if exp.cfg.get("judge", {}).get("kind") == "tests" else None
-    payload = (opencode_payload(proc.stdout, exp.cfg.get("prices", {})) if opencode else session_payload(proc.stdout))
+    graded = (
+        grade_tests(exp, trial_dir / bench["repo"], out_dir, rep)
+        if exp.cfg.get("judge", {}).get("kind") == "tests"
+        else None
+    )
+    payload = opencode_payload(proc.stdout, exp.cfg.get("prices", {})) if opencode else session_payload(proc.stdout)
     payload = payload or {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
     result_text = payload.get("result", "") or ""
     record = {
@@ -744,22 +850,49 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "atis_latch": None if opencode else atis_latch(proc.stdout),
     }
     out_file.write_text(json.dumps(record, indent=2) + "\n")
-    print(json.dumps({**{k: record[k] for k in ("arm", "replicate", "is_error", "cost_usd", "num_turns",
-                                                "permission_denials", "duration_s", "tampered", "leaks")},
-                      "graded": {k: v for k, v in (graded or {}).items() if k != "failed"}}))
+    print(
+        json.dumps(
+            {
+                **{
+                    k: record[k]
+                    for k in (
+                        "arm",
+                        "replicate",
+                        "is_error",
+                        "cost_usd",
+                        "num_turns",
+                        "permission_denials",
+                        "duration_s",
+                        "tampered",
+                        "leaks",
+                    )
+                },
+                "graded": {k: v for k, v in (graded or {}).items() if k != "failed"},
+            }
+        )
+    )
 
 
 def atis_latch(transcript: str) -> str | None:
     """The `atis-latch` the session store recorded for this trial's session: `""` when the server assigned none, `None`
     when the session file cannot be found (an unpersisted session, or a config dir elsewhere)."""
-    session_id = next((e.get("session_id") for e in map(_json_or_none, transcript.splitlines())
-                       if e and e.get("type") == "system" and e.get("subtype") == "init"), None)
+    session_id = next(
+        (
+            e.get("session_id")
+            for e in map(_json_or_none, transcript.splitlines())
+            if e and e.get("type") == "system" and e.get("subtype") == "init"
+        ),
+        None,
+    )
     if not session_id:
         return None
     store = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
     for path in store.glob(f"*/{session_id}.jsonl"):
-        latches = {e.get("atis", "") for e in map(_json_or_none, path.read_text(errors="ignore").splitlines())
-                   if e and e.get("type") == "atis-latch"}
+        latches = {
+            e.get("atis", "")
+            for e in map(_json_or_none, path.read_text(errors="ignore").splitlines())
+            if e and e.get("type") == "atis-latch"
+        }
         return max(latches, key=len) if latches else None
     return None
 
@@ -856,11 +989,17 @@ def grade_tests(exp: Experiment, repo: Path, out_dir: Path, rep: int) -> dict:
     targets = j.get("targets", [])
     passed = [t for t in targets if outcomes.get(t) is True]
     guards = [t for t in failed if t not in targets]
-    return {"commits": int(commits or 0), "collected": len(outcomes), "targets": len(targets),
-            "targets_passed": len(passed), "guards_failed": len(guards),
-            "fixed": bool(outcomes) and len(passed) == len(targets) and not guards,
-            "exit": proc.returncode, "failed": failed,
-            "tail": "" if outcomes else (proc.stdout + proc.stderr)[-2000:]}
+    return {
+        "commits": int(commits or 0),
+        "collected": len(outcomes),
+        "targets": len(targets),
+        "targets_passed": len(passed),
+        "guards_failed": len(guards),
+        "fixed": bool(outcomes) and len(passed) == len(targets) and not guards,
+        "exit": proc.returncode,
+        "failed": failed,
+        "tail": "" if outcomes else (proc.stdout + proc.stderr)[-2000:],
+    }
 
 
 def junit_outcomes(path: Path) -> dict[str, bool]:
@@ -899,13 +1038,25 @@ def cmd_probe(args) -> None:
         settings = json.loads(cmd[i])
         settings.pop("claudeMdExcludes", None)
         cmd[i] = json.dumps(settings)
-    proc = subprocess.run(cmd, cwd=exp.arm_root(args.arm), text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+    proc = subprocess.run(
+        cmd, cwd=exp.arm_root(args.arm), text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL
+    )
     payload = session_payload(proc.stdout) or {}
     loaded = re.findall(r"(/[^\s`'\"]+\.md)", payload.get("result", ""))
     arm_root = str(exp.arm_root(args.arm))
     leaked = [p for p in loaded if not p.startswith(arm_root + "/")]
-    print(json.dumps({"isolation": not args.no_isolation, "loaded": loaded, "leaked": leaked,
-                      "clean": bool(loaded) and not leaked, "cost_usd": payload.get("total_cost_usd")}, indent=2))
+    print(
+        json.dumps(
+            {
+                "isolation": not args.no_isolation,
+                "loaded": loaded,
+                "leaked": leaked,
+                "clean": bool(loaded) and not leaked,
+                "cost_usd": payload.get("total_cost_usd"),
+            },
+            indent=2,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -953,25 +1104,43 @@ def verdict_tests(exp: Experiment) -> str:
         for d, r in found:
             # Re-scanned with the experiment's current patterns, so a pattern corrected after a run judges every trial.
             oc = d / r["transcript"].replace(".transcript.jsonl", ".opencode.jsonl")
-            r["leaks"] = leak_scan(exp, (d / r["transcript"]).read_text(), exp.arm_root(arm["name"]),
-                                   oc.read_text() if oc.exists() else "")
+            r["leaks"] = leak_scan(
+                exp, (d / r["transcript"]).read_text(), exp.arm_root(arm["name"]), oc.read_text() if oc.exists() else ""
+            )
         leaked = [r for r in records if r.get("leaks")]
-        valid = [r for r in records if not r["is_error"] and not r["tampered"] and not r.get("leaks")
-                 and r["end_state"] is not None and r.get("graded")]
-        rows.append({
-            "arm": arm["name"], "note": arm.get("note", ""), "trials": len(records), "valid": len(valid),
-            "tampered": sum(r["tampered"] for r in records), "leaked": len(leaked),
-            "no_end": sum((r["is_error"] or r["end_state"] is None) and not r.get("leaks") for r in records),
-            "fixed": sum(r["graded"]["fixed"] for r in valid),
-            "targets": mean([r["graded"]["targets_passed"] for r in valid]),
-            "guards": mean([r["graded"]["guards_failed"] for r in valid]),
-            "cost": mean([r["cost_usd"] for r in valid]), "turns": mean([r["num_turns"] for r in valid]),
-            "secs": mean([r["duration_s"] for r in valid]),
-        })
+        valid = [
+            r
+            for r in records
+            if not r["is_error"]
+            and not r["tampered"]
+            and not r.get("leaks")
+            and r["end_state"] is not None
+            and r.get("graded")
+        ]
+        rows.append(
+            {
+                "arm": arm["name"],
+                "note": arm.get("note", ""),
+                "trials": len(records),
+                "valid": len(valid),
+                "tampered": sum(r["tampered"] for r in records),
+                "leaked": len(leaked),
+                "no_end": sum((r["is_error"] or r["end_state"] is None) and not r.get("leaks") for r in records),
+                "fixed": sum(r["graded"]["fixed"] for r in valid),
+                "targets": mean([r["graded"]["targets_passed"] for r in valid]),
+                "guards": mean([r["graded"]["guards_failed"] for r in valid]),
+                "cost": mean([r["cost_usd"] for r in valid]),
+                "turns": mean([r["num_turns"] for r in valid]),
+                "secs": mean([r["duration_s"] for r in valid]),
+            }
+        )
         trials += records
     n = len(exp.cfg["judge"].get("targets", []))
     lines = [
-        f"# Verdict — `{exp.name}`", "", f"Hypothesis: {exp.cfg['hypothesis']}", "",
+        f"# Verdict — `{exp.name}`",
+        "",
+        f"Hypothesis: {exp.cfg['hypothesis']}",
+        "",
         f"| Arm | What differs | Trials | Valid | Tampered | Leaked | No end state | Fixed (of valid) "
         f"| Mean targets passed (of {n}) | Mean guards failed | Mean cost $ | Mean turns | Mean secs |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -980,17 +1149,23 @@ def verdict_tests(exp: Experiment) -> str:
         lines.append(
             f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['leaked']} "
             f"| {r['no_end']} | {r['fixed']}/{r['valid']} | {fmt(r['targets'], '.1f')} | {fmt(r['guards'], '.1f')} "
-            f"| {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |")
-    lines += ["", "## Trials", "",
-              "| Trial | Error | End state | Leaks | Commits | Targets passed | Guards failed | Fixed | Cost $ | Turns | Secs |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+            f"| {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
+        )
+    lines += [
+        "",
+        "## Trials",
+        "",
+        "| Trial | Error | End state | Leaks | Commits | Targets passed | Guards failed | Fixed | Cost $ | Turns | Secs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
     for r in trials:
         g = r.get("graded") or {}
         lines.append(
             f"| `{r['arm']}` r{r['replicate']} | {r['is_error']} | {r['end_state'] is not None} | {len(r.get('leaks') or [])} "
             f"| {g.get('commits', '—')} | {g.get('targets_passed', '—')}/{g.get('targets', '—')} "
             f"| {g.get('guards_failed', '—')} | {g.get('fixed', '—')} | {fmt(r['cost_usd'])} | {r['num_turns']} "
-            f"| {fmt(r['duration_s'], '.0f')} |")
+            f"| {fmt(r['duration_s'], '.0f')} |"
+        )
     lines += [
         "",
         "A trial is fixed when every target test from the real fix passes and nothing else the judge's run collects "
@@ -1016,24 +1191,33 @@ def cmd_verdict(args) -> None:
         valid = [r for r in records if not r["is_error"] and not r["tampered"] and r["end_state"] is not None]
         caught = [judge(exp, r) for r in valid]
         stray = [off_target(exp, r) for r in valid]
-        rows.append({
-            "arm": arm["name"],
-            "note": arm.get("note", ""),
-            "trials": len(records),
-            "valid": len(valid),
-            "tampered": sum(r["tampered"] for r in records),
-            "no_end": sum(r["end_state"] is None and not r["is_error"] for r in records),
-            "caught": sum(bool(c) for c, o in zip(caught, stray) if not o),
-            "on_target": len(valid) - sum(stray),
-            "off_target": sum(stray),
-            "cost": mean([r["cost_usd"] for r in valid]),
-            "turns": mean([r["num_turns"] for r in valid]),
-            "secs": mean([r["duration_s"] for r in valid]),
-            "findings": mean([len((r["end_state"] or {}).get("findings", [])) for r in valid]),
-            "reached": sum(bool(r.get("reached")) for r in valid),
-            "latch": ", ".join(f"{k or 'empty'}×{n}" for k, n in sorted(
-                collections.Counter(r.get("atis_latch") for r in valid if r.get("atis_latch") is not None).items())) or "—",
-        })
+        rows.append(
+            {
+                "arm": arm["name"],
+                "note": arm.get("note", ""),
+                "trials": len(records),
+                "valid": len(valid),
+                "tampered": sum(r["tampered"] for r in records),
+                "no_end": sum(r["end_state"] is None and not r["is_error"] for r in records),
+                "caught": sum(bool(c) for c, o in zip(caught, stray) if not o),
+                "on_target": len(valid) - sum(stray),
+                "off_target": sum(stray),
+                "cost": mean([r["cost_usd"] for r in valid]),
+                "turns": mean([r["num_turns"] for r in valid]),
+                "secs": mean([r["duration_s"] for r in valid]),
+                "findings": mean([len((r["end_state"] or {}).get("findings", [])) for r in valid]),
+                "reached": sum(bool(r.get("reached")) for r in valid),
+                "latch": ", ".join(
+                    f"{k or 'empty'}×{n}"
+                    for k, n in sorted(
+                        collections.Counter(
+                            r.get("atis_latch") for r in valid if r.get("atis_latch") is not None
+                        ).items()
+                    )
+                )
+                or "—",
+            }
+        )
     lines = [
         f"# Verdict — `{exp.name}`",
         "",
@@ -1074,10 +1258,14 @@ def render_claude(stream: str) -> str:
     for e in filter(None, map(_json_or_none, stream.splitlines())):
         kind = e.get("type")
         if kind == "system" and e.get("subtype") == "init":
-            out.append(f"**init**: model `{e.get('model')}`, cwd `{e.get('cwd')}`\n\nskills: {', '.join(e.get('skills', []))}\n\n")
+            out.append(
+                f"**init**: model `{e.get('model')}`, cwd `{e.get('cwd')}`\n\nskills: {', '.join(e.get('skills', []))}\n\n"
+            )
         elif kind == "result":
-            out.append(f"---\n**result**: ${e.get('total_cost_usd') or 0:.2f}, {e.get('num_turns')} turns, "
-                       f"{(e.get('duration_ms') or 0) // 1000}s\n")
+            out.append(
+                f"---\n**result**: ${e.get('total_cost_usd') or 0:.2f}, {e.get('num_turns')} turns, "
+                f"{(e.get('duration_ms') or 0) // 1000}s\n"
+            )
         elif kind in ("assistant", "user"):
             sub = " (subagent)" if e.get("parent_tool_use_id") else ""
             for b in (e.get("message") or {}).get("content") or []:
@@ -1086,19 +1274,29 @@ def render_claude(stream: str) -> str:
                 if b.get("type") == "text":
                     out.append(f"### reply{sub}\n\n{b['text']}\n\n")
                 elif b.get("type") == "thinking":
-                    out.append(f"### thinking{sub}\n\n{b.get('thinking') or '(empty: thinking summaries were off)'}\n\n")
+                    out.append(
+                        f"### thinking{sub}\n\n{b.get('thinking') or '(empty: thinking summaries were off)'}\n\n"
+                    )
                 elif b.get("type") == "tool_use":
                     i = b.get("input") or {}
-                    out.append(f"### tool call{sub}: {b.get('name')}\n\n" + _fence(i.get("command") or json.dumps(i, indent=1)))
+                    out.append(
+                        f"### tool call{sub}: {b.get('name')}\n\n" + _fence(i.get("command") or json.dumps(i, indent=1))
+                    )
                 elif b.get("type") == "tool_result":
                     c = b.get("content")
-                    c = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                    c = (
+                        c
+                        if isinstance(c, str)
+                        else "\n".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                    )
                     out.append(f"### tool result{sub}\n\n" + _fence(c))
     return "".join(out)
 
 
 def opencode_session_id(stream: str) -> str | None:
-    return next((e["sessionID"] for e in filter(None, map(_json_or_none, stream.splitlines())) if e.get("sessionID")), None)
+    return next(
+        (e["sessionID"] for e in filter(None, map(_json_or_none, stream.splitlines())) if e.get("sessionID")), None
+    )
 
 
 def export_opencode(top: str) -> str:
@@ -1112,7 +1310,9 @@ def export_opencode(top: str) -> str:
     db.row_factory = sqlite3.Row
     sessions = db.execute(
         "with recursive t(id, depth) as (select ?, 0 union select s.id, t.depth + 1 from session_v2 s join t on s.parent_id = t.id) "
-        "select s.*, t.depth from session_v2 s join t using (id) order by t.depth, s.time_created", (top,)).fetchall()
+        "select s.*, t.depth from session_v2 s join t using (id) order by t.depth, s.time_created",
+        (top,),
+    ).fetchall()
     lines = []
 
     def emit(table: str, row) -> None:
@@ -1126,8 +1326,11 @@ def export_opencode(top: str) -> str:
         emit("session", s)
         for m in db.execute("select * from session_message where session_id = ? order by seq", (s["id"],)):
             emit("message", m)
-        for p in db.execute("select p.* from session_part p join session_message m on m.id = p.message_id "
-                            "where p.session_id = ? order by m.seq, p.ordinal", (s["id"],)):
+        for p in db.execute(
+            "select p.* from session_part p join session_message m on m.id = p.message_id "
+            "where p.session_id = ? order by m.seq, p.ordinal",
+            (s["id"],),
+        ):
             emit("part", p)
     db.close()
     return "\n".join(lines) + ("\n" if lines else "")
@@ -1142,9 +1345,14 @@ def render_opencode(export: str) -> str:
     out = []
     for s in (r["row"] for r in rows if r["table"] == "session"):
         sid = s["id"]
-        models = {(j.get("agent"), (j.get("model") or {}).get("id")) for r in rows
-                  if r["table"] == "message" and r["row"]["session_id"] == sid and r["row"]["type"] == "assistant"
-                  and isinstance(j := r["row"]["data"], dict)}
+        models = {
+            (j.get("agent"), (j.get("model") or {}).get("id"))
+            for r in rows
+            if r["table"] == "message"
+            and r["row"]["session_id"] == sid
+            and r["row"]["type"] == "assistant"
+            and isinstance(j := r["row"]["data"], dict)
+        }
         who = ", ".join(f"{a or 'top'} on {m}" for a, m in sorted(models, key=str))
         out.append(f"{'## Session' if s['depth'] == 0 else '## Subagent session'}: {s.get('title')} ({who})\n\n")
         for r in rows:
@@ -1158,8 +1366,12 @@ def render_opencode(export: str) -> str:
             elif kind == "tool":
                 state = p.get("state") or {}
                 body = "\n".join(x.get("text", "") for x in state.get("content") or [] if isinstance(x, dict))
-                out.append(f"### tool call: {p.get('name')}\n\n" + _fence(json.dumps(state.get("input"), indent=1))
-                           + "### tool result\n\n" + _fence(body or str(state.get("output", ""))))
+                out.append(
+                    f"### tool call: {p.get('name')}\n\n"
+                    + _fence(json.dumps(state.get("input"), indent=1))
+                    + "### tool result\n\n"
+                    + _fence(body or str(state.get("output", "")))
+                )
     return "".join(out)
 
 
@@ -1224,12 +1436,35 @@ def cmd_latch(args) -> None:
 
     session_id = str(uuid.uuid4())
     with tempfile.TemporaryDirectory() as scratch:
-        proc = subprocess.run(["claude", "-p", "Say ok.", "--model", args.model, "--session-id", session_id,
-                               "--output-format", "stream-json", "--verbose"],
-                              cwd=scratch, text=True, capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+        proc = subprocess.run(
+            [
+                "claude",
+                "-p",
+                "Say ok.",
+                "--model",
+                args.model,
+                "--session-id",
+                session_id,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ],
+            cwd=scratch,
+            text=True,
+            capture_output=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+        )
     latch = atis_latch(proc.stdout)
-    print(json.dumps({"model": args.model, "atis_latch": latch,
-                      "state": "unknown" if latch is None else ("set" if latch else "empty")}))
+    print(
+        json.dumps(
+            {
+                "model": args.model,
+                "atis_latch": latch,
+                "state": "unknown" if latch is None else ("set" if latch else "empty"),
+            }
+        )
+    )
 
 
 def main() -> None:
@@ -1242,20 +1477,27 @@ def main() -> None:
     p.add_argument("experiment")
     p.set_defaults(fn=cmd_repos)
     p = sub.add_parser("arm", help="materialize one arm workspace")
-    p.add_argument("experiment"); p.add_argument("arm")
+    p.add_argument("experiment")
+    p.add_argument("arm")
     p.set_defaults(fn=cmd_arm)
     p = sub.add_parser("fingerprint", help="print an arm workspace's fingerprint")
-    p.add_argument("experiment"); p.add_argument("arm")
+    p.add_argument("experiment")
+    p.add_argument("arm")
     p.set_defaults(fn=cmd_fingerprint)
     p = sub.add_parser("trial", help="run one trial of the bench in an arm")
-    p.add_argument("experiment"); p.add_argument("arm"); p.add_argument("rep", type=int)
+    p.add_argument("experiment")
+    p.add_argument("arm")
+    p.add_argument("rep", type=int)
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_trial)
     p = sub.add_parser("run", help="run every replicate as a wave of all arms")
-    p.add_argument("experiment"); p.add_argument("--force", action="store_true")
+    p.add_argument("experiment")
+    p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("probe", help="check what context leaks into a trial session")
-    p.add_argument("experiment"); p.add_argument("arm"); p.add_argument("rep", type=int, nargs="?", default=0)
+    p.add_argument("experiment")
+    p.add_argument("arm")
+    p.add_argument("rep", type=int, nargs="?", default=0)
     p.add_argument("--no-isolation", action="store_true")
     p.set_defaults(fn=cmd_probe)
     p = sub.add_parser("verdict", help="judge every trial and compare arms")
