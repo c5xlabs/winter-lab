@@ -29,6 +29,7 @@ replicates = 2                                                     # waves; each
 # [subagents]                                                      # …or to one fixed model per harness
 # claude = { model = "claude-haiku-5-5", effort = "low" }
 # disallowed_tools = ["WebFetch", "WebSearch"]                     # Claude Code; OpenCode takes [opencode_config]
+# account_connectors = false                                       # default: no claude.ai connectors (isolation.md)
 
 [bench]
 prompt = "bench.md"                 # the transformed node prompt; {{trial_dir}}, {{trial_env}}, {{seed_base}} substituted
@@ -38,6 +39,7 @@ seed = "seed.patch"                 # applied and committed as the change the be
 seed_message = "…"                  # the seeded commit's message — the work item's stated intent
 # as_of = "<ISO instant>"           # a replay: pin extensions and seal every repo as of then (isolation.md)
 # setup = ["uv sync -q"]            # run in the bench repo before the session — what provisioning would do
+# cwd = "{{trial_dir}}/blizzard"     # where the session starts; default the arm workspace's root (see below)
 # seed_author = "Name <email>"      # the seeded commit's author; default a neutral worker identity
 # allowed_tools = ["Read", "Grep"]  # optional allowlist; narrows the bench below the fleet's posture
 
@@ -74,11 +76,20 @@ session tree's tokens. A model with no published price goes in `unpriced = { "pr
 report partial cost (`lab:price-every-model`). `[opencode_config]` is passed to OpenCode as its config, for example
 `[opencode_config.permission]` to deny web tools.
 
+## Where a session starts
+
+A trial starts where the real session it stands for starts, because Claude Code loads the `CLAUDE.md` of its start
+directory and of every ancestor at launch, and the rest only when a tool reads a file beside one. A fleet worker starts
+at the workspace root, which is the default. A bench that stands for a developer working inside one repository, such as
+a study of a project's own context with no workspace routing above it, sets `[bench].cwd` to a directory in the trial
+env, `{{trial_dir}}` and `{{trial_env}}` substituted. `lab.py` refuses a `cwd` outside the arm, and `probe` starts in
+the same place, so the probe lists what the trial will load.
+
 ## Lab-local repositories
 
 An arm that needs a repository the workspace fetches from a remote to hold different content, such as an extension whose
-convention is the treatment, gets it from the lab, never from a pushed branch. Declare the repository and its variants,
-each a patch against the pinned commit kept in the experiment folder:
+convention is the treatment or a project's own `CLAUDE.md`, gets it from the lab, never from a pushed branch. Declare
+the repository and its variants, each a patch kept in the experiment folder:
 
 ```toml
 [[repo]]
@@ -90,12 +101,40 @@ name = "b"
 repos = { winter-workflow = "alias" }   # an arm naming no variant gets `base`, the pinned commit
 ```
 
-`lab.py repos <exp>` builds every variant: the pinned tree with the patch applied, committed with no parent and a fixed
-identity, date, and message, so the same patch yields the same sha on any machine. Each variant gets its own bare repo
-holding only `master`, under the lab's ignored `.winter/lab/repos/` at a digested path. `repos.json` records the shas,
-and a rebuild that differs stops. `lab.py arm` builds them on demand and points the arm's `url`, `ref`, and lock entry
-at its variant. Every arm is served from the lab, `base` included, so arms differ only in content. Write a variant's
-patch with `git diff --cached --binary` in a clone at the pinned commit, so symlinks and renames survive.
+`lab.py repos <exp>` builds every variant with a fixed identity, date, and message, so the same patch yields the same
+sha on any machine. Each variant gets its own bare repo under the lab's ignored `.winter/lab/repos/` at a digested path,
+borrowing its objects from one cached clone of the repository. `repos.json` records the shas, and a rebuild that differs
+stops. `lab.py arm` builds them on demand. Every arm is served from the lab, `base` included, so arms differ only in
+content. Write a variant's patch with `git diff --cached --binary` in a clone at the commit it applies to, so symlinks
+and renames survive.
+
+- **A pinned standalone** (an extension): the pinned tree with the patch applied, one parentless commit on `master`. The
+  arm's `url`, `ref`, and lock entry point at it.
+- **A project repository** (`[[project_repository]]` with an explicit `name`): one commit on top of the variant's
+  `base`, carrying the patch, on the repository's main branch. The `base` variant's commit carries only the shared
+  `patch` (below), or nothing, so every arm's history has the same shape, and the history below is the real one, because
+  agents read `git log` and `git blame` in a real checkout. `base` defaults to `[bench].seed_base` for the bench repo;
+  any other project repo names its own. Set `message` to what a real commit carrying the change would say, and `author`
+  (`"Name <email>"`) to someone who would make it; every variant uses both, dated as its `base`. The arm's `url` points
+  at the variant; a bench repo's trial env is reset to the variant's commit, which is what `{{seed_base}}` then names.
+
+```toml
+[[repo]]
+name = "app"                        # a named project repository of the workspace, here the bench repo
+message = "Update contributor guide"
+author = "A. Developer <dev@example.com>"
+patch = "repos/app/no-external-writes.patch"          # optional; every variant, base included, carries it first
+variants = { terse = "repos/app/terse-claude-md.patch" }
+```
+
+A repository's `patch` holds something constant across every arm: it is applied first in every variant, `base` included,
+and each variant's own patch is written against the result. Use it to take out an instruction that would make a trial
+act outside the lab, such as a contributor rule to file a tracker ticket before branching, when that instruction is not
+what the experiment studies. It changes what every arm measures, so the experiment's README names it.
+
+A trial that runs `git show HEAD~1` under the seeded commit sees its variant's change; in the `base` arm it sees an
+empty commit. Keep the message neutral to every variant, as the arm commit is
+([isolation.md — Arm identity](./isolation.md#arm-identity)).
 
 ## Scenarios
 

@@ -58,9 +58,12 @@ is never pushed, so winter counts it as unpushed work.
 ## Trials are the arm's own feature envs
 
 A trial runs in `t<rep>`, created with the arm's own `winter ws init t<rep>`, inside the arm's port band. The bench
-repo's worktree is reset to `seed_base` and the seed committed on top. The harness's working directory is the arm
-workspace's root, as a fleet worker's is, and the bench names the trial env by absolute path (`{{trial_dir}}`). The
-trial sees the arm's routing from the root down, exactly as a worker would.
+repo's worktree is reset to `seed_base` (or, when the lab serves the bench repo as a variant, to that variant's commit
+on `seed_base`) and the seed committed on top. The harness's working directory is the arm workspace's root, as a fleet
+worker's is, and the bench names the trial env by absolute path (`{{trial_dir}}`). The trial sees the arm's routing from
+the root down, exactly as a worker would. A bench whose real session starts elsewhere, such as a developer's inside a
+repo checkout, sets `[bench].cwd`; see
+[experiments.md — Where a session starts](./experiments.md#where-a-session-starts).
 
 Provisioning and services are not run by the driver; a bench that needs a running stack provisions its trial env with
 the arm's own `winter provision t<rep>` and `winter service up t<rep>`.

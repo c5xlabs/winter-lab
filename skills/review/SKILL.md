@@ -32,7 +32,8 @@ Work from the lab root on `experiments/<exp>/`. Read only; fix nothing.
 5. **Records**, if trials have run. For each record:
    - `tampered`, non-empty `strays`, or `leaks` → `lab:only-the-design`.
    - `<n>.prompt.md` differing from the bench in anything but placeholders → `lab:only-the-design`.
-   - transcript `init.cwd` not the arm root, or no `atis_latch` → `lab:fleet-posture`.
+   - transcript `init.cwd` not the bench's start (`[bench].cwd`, else the arm root), or no `atis_latch` →
+     `lab:fleet-posture`.
    - non-empty `leaks` → void. Non-empty `unpriced_models` is partial cost, which the verdict must flag
      (`lab:price-every-model`).
 

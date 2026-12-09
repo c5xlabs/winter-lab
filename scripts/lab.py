@@ -29,7 +29,27 @@ LAB_AUTHOR = {
 }
 
 
+def session_env(exp: Experiment | None = None, env: dict[str, str] | None = None) -> dict[str, str]:
+    """`env` for a harness session the lab starts. Claude Code otherwise hands every session the account's claude.ai
+    connectors (Jira, Slack, Gmail, Drive) whatever `--setting-sources` says, so a trial acting on its work item could
+    file a real ticket or send a real message as the account's owner. An experiment opts back in with
+    `account_connectors = true`."""
+    env = dict(env if env is not None else os.environ)
+    if not (exp and exp.cfg.get("account_connectors")):
+        env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+    return env
+
+
+def physical_env(cwd: Path, env: dict[str, str] | None = None) -> dict[str, str]:
+    """`env` with `PWD` set to `cwd`'s physical path. A shell trusts an inherited `PWD` that names its directory by
+    another route, so a lab reached through a symlink would otherwise hand the symlink's name to every arm's shim and
+    trial session, though the lab's physical directory is the one kept neutral."""
+    return {**(env if env is not None else os.environ), "PWD": str(Path(cwd).resolve())}
+
+
 def sh(cmd: list[str], cwd: Path | None = None, check: bool = True, **kw) -> str:
+    if cwd is not None:
+        kw["env"] = physical_env(cwd, kw.get("env"))
     proc = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True, **kw)
     if check and proc.returncode != 0:
         sys.exit(f"command failed ({proc.returncode}): {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}")
@@ -73,8 +93,8 @@ class Experiment:
         self.repo = self._lab_repo()
 
     def _load_scenario(self) -> None:
-        """`[bench].scenario` names a frozen input shared between experiments, `scenarios/<name>/scenario.toml`. Its keys
-        are the bench's defaults, its `seed` and `work_item` files resolved beside it."""
+        """`[bench].scenario` names a frozen input shared between experiments, `scenarios/<name>/scenario.toml`. Its
+        keys are the bench's defaults, its `seed` and `work_item` files resolved beside it."""
         bench = self.cfg["bench"]
         if not (name := bench.get("scenario")):
             return
@@ -166,6 +186,37 @@ class Experiment:
         sh(["git", "fetch", "-q", "origin"], cwd=path, timeout=900)
         return path
 
+    def variant(self, arm: str, repo: str) -> str | None:
+        """The `[[repo]]` variant an arm gets of `repo`: its `repos` choice, else `base`; `None` when the lab does not
+        serve `repo` locally."""
+        if not any(spec["name"] == repo for spec in self.cfg.get("repo", [])):
+            return None
+        return (self.arm(arm).get("repos") or {}).get(repo, "base")
+
+    def bench_base(self, arm: str) -> str:
+        """The commit the arm's bench repo is reset to before seeding: `seed_base`, or — when the lab serves the bench
+        repo as a variant — that variant's commit, which sits on `seed_base` carrying the variant's patch."""
+        bench = self.cfg["bench"]
+        if (variant := self.variant(arm, bench["repo"])) is None:
+            return bench["seed_base"]
+        recorded = json.loads((self.dir / "repos.json").read_text())
+        return recorded[bench["repo"]][variant]
+
+    def session_cwd(self, arm: str, trial_dir: Path) -> Path:
+        """Where a trial session starts: the arm workspace's root, as a fleet worker does, or `[bench].cwd` — a path
+        under the trial env for a bench whose real session starts there (a developer inside a repo checkout). Claude
+        Code loads the memory files of the start directory and every ancestor, so the start decides which reach the
+        session at launch."""
+        root = self.arm_root(arm)
+        if not (cwd := self.cfg["bench"].get("cwd")):
+            return root
+        path = Path(cwd.replace("{{trial_dir}}", str(trial_dir)).replace("{{trial_env}}", trial_dir.name)).resolve()
+        if not path.is_relative_to(root.resolve()):
+            sys.exit(f"[bench].cwd {cwd!r} resolves to {path}, outside the arm workspace {root}")
+        if not path.is_dir():
+            sys.exit(f"[bench].cwd {cwd!r} resolves to {path}, which is not a directory in the trial env")
+        return path
+
     def check_capacity(self) -> None:
         """Every replicate gets its own trial env in each arm, plus t0 for the probe."""
         need = int(self.cfg.get("replicates", 1)) + 1
@@ -200,10 +251,14 @@ def cmd_pin(args) -> None:
     winter(["ws", "update", "--freeze"], cwd=root)
     if as_of := exp.cfg["bench"].get("as_of"):
         pin_as_of(root, as_of)
-    # Staged first: the lock is a new file the freeze created, and a plain diff skips untracked files.
-    sh(["git", "add", "--", ".winter/config.toml", ".winter/config.lock"], cwd=root)
-    patch = sh(["git", "diff", "--cached", "--", ".winter/config.toml", ".winter/config.lock"], cwd=root) + "\n"
-    lock = tomllib.loads((root / ".winter" / "config.lock").read_text())
+    # Staged first: the lock is a new file the freeze created, and a plain diff skips untracked files. A workspace with
+    # no standalones has nothing to freeze and gets no lock, so its pins are an empty patch.
+    frozen = [f for f in (".winter/config.toml", ".winter/config.lock") if (root / f).exists()]
+    sh(["git", "add", "--", *frozen], cwd=root)
+    patch = sh(["git", "diff", "--cached", "--", *frozen], cwd=root)
+    patch = patch + "\n" if patch else ""
+    lock_path = root / ".winter" / "config.lock"
+    lock = tomllib.loads(lock_path.read_text()) if lock_path.exists() else {}
     winter(["ws", "destroy", env, "--force"], cwd=exp.lab, timeout=900)
     sh(["git", "branch", "-D", env], cwd=source)
 
@@ -268,26 +323,31 @@ def arm_tree(exp: Experiment, source: Path, arm: dict) -> str:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         sh(["git", "read-tree", pins["base"]], cwd=source, env=env)
         for patch in ["pins.patch", arm.get("patch")]:
-            if patch:
+            if patch and (exp.dir / patch).read_text().strip():
                 sh(["git", "apply", "--cached", str(exp.dir / patch)], cwd=source, env=env)
-        for name, variants in local.items():
+        for name, (kind, variants) in local.items():
             variant = (arm.get("repos") or {}).get(name, "base")
             if variant not in variants:
                 sys.exit(f"arm {arm['name']} asks for {name} variant {variant!r}; [[repo]] declares {sorted(variants)}")
             url, commit = variants[variant]
-            for path, kind in ((".winter/config.toml", "standalone_repository"), (".winter/config.lock", "standalone")):
+            # A standalone is pinned by `ref` and its lock entry; a project repo tracks its main branch, which the
+            # variant's bare repo holds at the variant's commit, so only its `url` moves.
+            edits = (
+                [
+                    (".winter/config.toml", "standalone_repository", {"url": url, "ref": commit}),
+                    (".winter/config.lock", "standalone", {"ref": commit, "commit": commit}),
+                ]
+                if kind == "standalone"
+                else [(".winter/config.toml", "project_repository", {"url": url})]
+            )
+            for path, table, fields in edits:
                 text = subprocess.run(
                     ["git", "show", f":{path}"], cwd=source, env=env, text=True, capture_output=True, check=True
                 ).stdout
-                fields = (
-                    {"url": url, "ref": commit}
-                    if kind == "standalone_repository"
-                    else {"ref": commit, "commit": commit}
-                )
                 blob = subprocess.run(
                     ["git", "hash-object", "-w", "--stdin"],
                     cwd=source,
-                    input=set_toml_block(text, kind, name, fields),
+                    input=set_toml_block(text, table, name, fields),
                     text=True,
                     capture_output=True,
                     check=True,
@@ -305,9 +365,9 @@ def set_toml_block(text: str, table: str, name: str, fields: dict[str, str]) -> 
             for key, value in fields.items():
                 line = f'{key} = "{value}"'
                 if re.search(rf"(?m)^{key}\s*=", block):
-                    block = re.sub(rf"(?m)^{key}\s*=.*$", lambda _: line, block)
+                    block = re.sub(rf"(?m)^{key}\s*=.*$", lambda _, line=line: line, block)
                 else:
-                    block = re.sub(r"(?m)^(name\s*=.*)$", lambda m: f"{m.group(1)}\n{line}", block, count=1)
+                    block = re.sub(r"(?m)^(name\s*=.*)$", lambda m, line=line: f"{m.group(1)}\n{line}", block, count=1)
             blocks[i] = block
             return "".join(blocks)
     sys.exit(f"no [[{table}]] named {name!r} to repoint")
@@ -321,54 +381,98 @@ LOCAL_COMMIT = {
 }
 
 
-def build_local_repos(exp: Experiment) -> dict[str, dict[str, tuple[str, str]]]:
-    """Serve each `[[repo]]` from the lab instead of its remote: per variant (`base`, the pinned commit's tree, plus
-    each declared patch applied to it), one parentless commit with a fixed identity, date, and message — so a rebuild
-    on any machine yields the same sha — in its own bare repo holding only `master`. The bare repos sit under the
-    lab's ignored `.winter/lab/repos/`, at a path digested from experiment, repo, and variant, so a trial sees neither
-    the experiment's name nor another variant's branch. `repos.json` records every sha; a rebuild that differs stops.
-    Returns {repo: {variant: (url, sha)}}."""
+def build_local_repos(exp: Experiment) -> dict[str, tuple[str, dict[str, tuple[str, str]]]]:
+    """Serve each `[[repo]]` from the lab instead of its remote, one bare repo per variant (`base`, plus each declared
+    patch). Every variant's commit carries a fixed identity, date, and message, so a rebuild on any machine yields the
+    same sha:
+
+    - a pinned standalone: the pinned commit's tree, patched, as one parentless commit on `master`;
+    - a project repo: one commit on top of its `base` (default: `[bench].seed_base` for the bench repo) carrying the
+      patches — only the repo's shared `patch`, or nothing, for the `base` variant, so every arm's history has the same
+      shape — on the repo's main branch.
+      The history stays because agents read it (`git log`, `git blame`) in a real checkout.
+
+    The bare repos sit under the lab's ignored `.winter/lab/repos/`, at a path digested from experiment, repo, and
+    variant, so a trial sees neither the experiment's name nor another variant's branch. Each borrows its objects from
+    the repo's cache through `objects/info/alternates`, so a large project repo is stored once. `repos.json` records
+    every sha; a rebuild that differs stops. Returns {repo: (kind, {variant: (url, sha)})}."""
     pins = json.loads((exp.dir / "pins.json").read_text())
     source = exp.source()
     config = tomllib.loads(sh(["git", "show", f"{pins['base']}:.winter/config.toml"], cwd=source))
-    declared = {r["name"]: r for r in config.get("standalone_repository", [])}
+    standalones = {r["name"]: r for r in config.get("standalone_repository", [])}
+    projects = {r["name"]: r for r in config.get("project_repository", []) if r.get("name")}
     recorded_path = exp.dir / "repos.json"
     recorded = json.loads(recorded_path.read_text()) if recorded_path.exists() else {}
-    out: dict[str, dict[str, tuple[str, str]]] = {}
+    out: dict[str, tuple[str, dict[str, tuple[str, str]]]] = {}
     for spec in exp.cfg["repo"]:
         name = spec["name"]
-        if name not in declared or name not in pins["extensions"]:
-            sys.exit(f"[[repo]] {name}: only a pinned standalone repository of the workspace can be served locally")
+        if name in standalones and name in pins["extensions"]:
+            kind, url, base, branch = "standalone", standalones[name]["url"], pins["extensions"][name], "master"
+        elif name in projects:
+            base = spec.get("base") or (exp.cfg["bench"]["seed_base"] if name == exp.cfg["bench"]["repo"] else None)
+            if not base:
+                sys.exit(
+                    f"[[repo]] {name}: a project repo that is not the bench repo needs `base`, the commit its "
+                    "variants are cut on"
+                )
+            kind, url = "project", projects[name]["url"]
+            branch = projects[name].get("main_branch") or config.get("main_branch") or "main"
+        else:
+            sys.exit(
+                f"[[repo]] {name}: only a pinned standalone or a named [[project_repository]] of the workspace "
+                "can be served locally"
+            )
         cache = exp.lab / ".winter" / "lab" / "cache" / f"{name}.git"
         if not cache.exists():
             cache.parent.mkdir(parents=True, exist_ok=True)
-            sh(["git", "clone", "-q", "--bare", declared[name]["url"], str(cache)], timeout=900)
-        pinned = pins["extensions"][name]
-        if subprocess.run(["git", "cat-file", "-e", f"{pinned}^{{commit}}"], cwd=cache).returncode:
-            sh(["git", "fetch", "-q", "origin", "+refs/heads/*:refs/heads/*"], cwd=cache, timeout=900)
+            sh(["git", "clone", "-q", "--bare", url, str(cache)], timeout=1800)
+        if subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], cwd=cache, capture_output=True).returncode:
+            sh(["git", "fetch", "-q", "origin", "+refs/heads/*:refs/heads/*"], cwd=cache, timeout=1800)
+        base = sh(["git", "rev-parse", f"{base}^{{commit}}"], cwd=cache)
         variants = {"base": None, **spec.get("variants", {})}
-        out[name] = {}
+        out[name] = (kind, {})
         for variant, patch in variants.items():
             with tempfile.TemporaryDirectory() as tmp:
                 env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
-                sh(["git", "read-tree", pinned], cwd=cache, env=env)
-                if patch:
-                    sh(["git", "apply", "--cached", str(exp.dir / patch)], cwd=cache, env=env)
+                sh(["git", "read-tree", base], cwd=cache, env=env)
+                # The repo's own `patch` first, in every variant: what the experiment holds constant across arms.
+                for p in (spec.get("patch"), patch):
+                    if p:
+                        sh(["git", "apply", "--cached", str(exp.dir / p)], cwd=cache, env=env)
                 tree = sh(["git", "write-tree"], cwd=cache, env=env)
-            commit = sh(["git", "commit-tree", tree, "-m", name], cwd=cache, env={**os.environ, **LOCAL_COMMIT})
+            if kind == "standalone":
+                commit_args, identity = ["-m", name], LOCAL_COMMIT
+            else:
+                # It sits on real history an agent reads with `git log`, so it looks like the commits below it: dated
+                # as its base (still the same sha on any machine), by `author` where the experiment gives one.
+                commit_args = ["-p", base, "-m", spec.get("message", "Update project files")]
+                when = sh(["git", "log", "-1", "--format=%cI", base], cwd=cache)
+                who, email = re.fullmatch(r"(.+?)\s*<(.+)>", spec.get("author", "winter <winter@localhost>")).groups()
+                identity = {
+                    "GIT_AUTHOR_NAME": who,
+                    "GIT_AUTHOR_EMAIL": email,
+                    "GIT_COMMITTER_NAME": who,
+                    "GIT_COMMITTER_EMAIL": email,
+                    "GIT_AUTHOR_DATE": when,
+                    "GIT_COMMITTER_DATE": when,
+                }
+            commit = sh(["git", "commit-tree", tree, *commit_args], cwd=cache, env={**os.environ, **identity})
             if (want := recorded.get(name, {}).get(variant)) and want != commit:
                 sys.exit(
-                    f"{name} variant {variant} rebuilt as {commit[:12]}, recorded {want[:12]}: its patch or the "
-                    "pin changed; an experiment with trials never changes either"
+                    f"{name} variant {variant} rebuilt as {commit[:12]}, recorded {want[:12]}: its patch or its "
+                    "base changed; an experiment with trials never changes either"
                 )
             digest = hashlib.sha256(f"{exp.name}/{name}/{variant}".encode()).hexdigest()[:10]
             bare = exp.lab / ".winter" / "lab" / "repos" / digest / f"{name}.git"
             if not bare.exists():
                 bare.parent.mkdir(parents=True, exist_ok=True)
-                sh(["git", "init", "-q", "--bare", "-b", "master", str(bare)])
-            sh(["git", "push", "-q", "--force", str(bare), f"{commit}:refs/heads/master"], cwd=cache)
-            out[name][variant] = (f"file://{bare}", commit)
-    shas = {n: {v: c for v, (_, c) in vs.items()} for n, vs in out.items()}
+                sh(["git", "init", "-q", "--bare", "-b", branch, str(bare)])
+            (bare / "objects" / "info").mkdir(parents=True, exist_ok=True)
+            (bare / "objects" / "info" / "alternates").write_text(str((cache / "objects").resolve()) + "\n")
+            sh(["git", "update-ref", f"refs/heads/{branch}", commit], cwd=bare)
+            sh(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=bare)
+            out[name][1][variant] = (f"file://{bare}", commit)
+    shas = {n: {v: c for v, (_, c) in vs.items()} for n, (_, vs) in out.items()}
     if shas != recorded:
         recorded_path.write_text(json.dumps({**recorded, **shas}, indent=2) + "\n")
     return out
@@ -379,7 +483,7 @@ def cmd_repos(args) -> None:
     exp = Experiment(args.experiment)
     print(
         json.dumps(
-            {n: {v: {"url": u, "sha": c} for v, (u, c) in vs.items()} for n, vs in build_local_repos(exp).items()},
+            {n: {v: {"url": u, "sha": c} for v, (u, c) in vs.items()} for n, (_, vs) in build_local_repos(exp).items()},
             indent=2,
         )
     )
@@ -477,15 +581,19 @@ def seal_repo(repo: Path, cut: str, bare: Path) -> None:
 
 def seal_arm(exp: Experiment, arm: str) -> None:
     """Cut every repo in an arm at the bench's `as_of` instant, for a bench that replays real past work: the bench
-    repo at `seed_base`, every other project repo at its mainline as of then, every extension at its pin. A trial can
-    otherwise read the real fix one `git log --all` away. The bare repos each `origin` now names sit in the lab env,
-    beside the arm's workspace, never inside it."""
+    repo at its bench base, a project repo the lab serves at its variant, every other project repo at its mainline as
+    of then, every extension at its pin. A trial can otherwise read the real fix one `git log --all` away. The bare
+    repos each `origin` now names sit in the lab env, beside the arm's workspace, never inside it."""
     bench = exp.cfg["bench"]
     root = exp.arm_root(arm)
     sealed = exp.lab / exp.arm_env(arm) / "sealed"
-    repos = [
-        (p, bench["seed_base"] if p.name == bench["repo"] else None) for p in sorted((root / "projects").iterdir())
-    ]
+
+    def cut_of(repo: Path) -> str | None:
+        if repo.name == bench["repo"]:
+            return exp.bench_base(arm)
+        return "HEAD" if exp.variant(arm, repo.name) else None  # a served variant is its own cut
+
+    repos = [(p, cut_of(p)) for p in sorted((root / "projects").iterdir())]
     repos += [(p, "HEAD") for p in sorted((root / ".winter" / "ext").iterdir())]
     for repo, cut in repos:
         if not (repo / ".git").exists():
@@ -586,7 +694,8 @@ def harness_cmd(exp: Experiment, arm: str, prompt: str) -> list[str]:
 def opencode_payload(stdout: str, prices: dict) -> dict | None:
     """An OpenCode run in the shape of Claude Code's `result` event. The event stream carries only the top session, so
     tokens come from OpenCode's store, summed over that session and every session it spawned. On a subscription
-    OpenCode reports no cost; `[prices."<model>"]` (per MTok: input, cache_read, cache_write, output) prices the tokens."""
+    OpenCode reports no cost; `[prices."<model>"]` (per MTok: input, cache_read, cache_write, output) prices the
+    tokens."""
     import sqlite3
 
     events = []
@@ -604,7 +713,8 @@ def opencode_payload(stdout: str, prices: dict) -> dict | None:
     db = sqlite3.connect(f"file:{Path.home()}/.local/share/opencode/opencode.db?mode=ro", uri=True)
     rows = db.execute(
         "with recursive t(id) as (select ? union select s.id from session_v2 s join t on s.parent_id = t.id) "
-        "select s.model, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write "
+        "select s.model, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, "
+        "s.tokens_cache_write "
         "from session_v2 s join t using (id)",
         (events[0]["sessionID"],),
     ).fetchall()
@@ -614,7 +724,7 @@ def opencode_payload(stdout: str, prices: dict) -> dict | None:
         m = json.loads(raw or "{}")
         name = f"{m.get('providerID')}/{m.get('id')}"
         total = usage.setdefault(name, dict.fromkeys(("input", "output", "reasoning", "cache_read", "cache_write"), 0))
-        for key, n in zip(total, tokens):
+        for key, n in zip(total, tokens, strict=False):
             total[key] += n
     cost, unpriced = price_opencode(usage, prices)
     return {
@@ -680,8 +790,9 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
     winter(["ws", "init", tenv], cwd=root, timeout=900)
     bench = exp.cfg["bench"]
     repo_dir = root / tenv / bench["repo"]
-    sh(["git", "checkout", "-q", "--detach", bench["seed_base"]], cwd=repo_dir)
-    sh(["git", "reset", "-q", "--hard", bench["seed_base"]], cwd=repo_dir)
+    base = exp.bench_base(arm)
+    sh(["git", "checkout", "-q", "--detach", base], cwd=repo_dir)
+    sh(["git", "reset", "-q", "--hard", base], cwd=repo_dir)
     if seed := bench.get("seed"):
         # --index: a seed may add files, which `commit -a` alone leaves out.
         sh(["git", "apply", "--index", str(exp.dir / seed)], cwd=repo_dir)
@@ -739,10 +850,10 @@ def cmd_run(args) -> None:
         todo = [a for a in arms if args.force or not (exp.cell(a) / f"{exp.stem(rep)}.json").exists()]
         prepared = {a: prepare_trial_env(exp, a, rep) for a in todo}
         with ThreadPoolExecutor(max_workers=len(todo) or 1) as pool:
-            list(pool.map(lambda a: run_trial(exp, a, rep, True, prepared[a]), todo))
+            list(pool.map(lambda a, rep=rep, prepared=prepared: run_trial(exp, a, rep, True, prepared[a]), todo))
 
 
-def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Path | None = None) -> None:
+def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path | None = None) -> None:
     root = exp.arm_root(arm)
     if not root.exists():
         sys.exit(f"arm {arm} is not materialized; run `lab.py arm {exp.name} {arm}`")
@@ -764,15 +875,16 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     prompt = (
         prompt.replace("{{trial_dir}}", str(trial_dir))
         .replace("{{trial_env}}", trial_dir.name)
-        .replace("{{seed_base}}", bench["seed_base"])
+        .replace("{{seed_base}}", exp.bench_base(arm))
     )
     if work_item := bench.get("work_item"):
         prompt = prompt.replace("{{work_item}}", Path(work_item).read_text().strip())
 
+    cwd = exp.session_cwd(arm, trial_dir)
     before = fingerprint(root)
     untracked_before = untracked(root)
     started = time.time()
-    env = {**os.environ}
+    env = session_env(exp)
     if ttl := exp.cfg.get("prompt_cache_ttl"):
         env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = ttl
     opencode = exp.setting(arm, "harness", "claude") == "opencode"
@@ -785,14 +897,14 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     env["BLIZZARD_ENV_IDS"] = trial_dir.name
     env["BLIZZARD_ENV_WORKDIRS"] = str(trial_dir)
     try:
-        # A fleet worker starts at the workspace root, never inside its feature env; the bench names the trial env by
-        # absolute path.
+        # A fleet worker starts at the workspace root, never inside its feature env, and the bench names the trial env
+        # by absolute path; a bench whose real session starts elsewhere says where in `[bench].cwd`.
         proc = subprocess.run(
             harness_cmd(exp, arm, prompt),
-            cwd=root,
+            cwd=cwd,
             text=True,
             capture_output=True,
-            env=env,
+            env=physical_env(cwd, env),
             timeout=int(exp.cfg.get("timeout_s", 1800)),
             stdin=subprocess.DEVNULL,
         )
@@ -809,7 +921,7 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     (out_dir / f"{stem}.prompt.md").write_text(prompt)
     export = write_opencode_export(transcript, proc.stdout) if opencode else None
     graded = (
-        grade_tests(exp, trial_dir / bench["repo"], out_dir, rep)
+        grade_tests(exp, arm, trial_dir / bench["repo"], out_dir, rep)
         if exp.cfg.get("judge", {}).get("kind") == "tests"
         else None
     )
@@ -965,12 +1077,12 @@ def leak_scan(exp: Experiment, transcript: str, arm_root: Path, export: str = ""
     return hits
 
 
-def grade_tests(exp: Experiment, repo: Path, out_dir: Path, rep: int) -> dict:
+def grade_tests(exp: Experiment, arm: str, repo: Path, out_dir: Path, rep: int) -> dict:
     """Judge a fix bench by tests the trial never saw: keep what the trial changed as a patch, lay the experiment's
     `hidden/` tree over the repo (the real fix's own tests), run `[judge].run`, and read each test's outcome. A trial
     fixed the work item when every `targets` test passes and nothing else the run collects fails."""
     j = exp.cfg["judge"]
-    base = exp.cfg["bench"]["seed_base"]
+    base = exp.bench_base(arm)
     sh(["git", "add", "-A"], cwd=repo)
     (out_dir / f"{exp.stem(rep)}.patch").write_text(sh(["git", "diff", "--cached", base], cwd=repo) + "\n")
     commits = sh(["git", "rev-list", "--count", f"{base}..HEAD"], cwd=repo)
@@ -1012,7 +1124,7 @@ def junit_outcomes(path: Path) -> dict[str, bool]:
         parts = mod.split(".")
         # classname is `tests.test_x` or `tests.test_x.TestClass`; the file is the longest prefix naming a test module.
         cut = next((i for i in range(len(parts), 0, -1) if parts[i - 1].startswith("test_")), len(parts))
-        node = "/".join(parts[:cut]) + ".py::" + "::".join(parts[cut:] + [name])
+        node = "/".join(parts[:cut]) + ".py::" + "::".join([*parts[cut:], name])
         out[node] = not any(c.tag in ("failure", "error") for c in case)
     return out
 
@@ -1038,8 +1150,15 @@ def cmd_probe(args) -> None:
         settings = json.loads(cmd[i])
         settings.pop("claudeMdExcludes", None)
         cmd[i] = json.dumps(settings)
+    cwd = exp.session_cwd(args.arm, trial_dir)
     proc = subprocess.run(
-        cmd, cwd=exp.arm_root(args.arm), text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL
+        cmd,
+        cwd=cwd,
+        text=True,
+        capture_output=True,
+        timeout=600,
+        stdin=subprocess.DEVNULL,
+        env=physical_env(cwd, session_env(exp)),
     )
     payload = session_payload(proc.stdout) or {}
     loaded = re.findall(r"(/[^\s`'\"]+\.md)", payload.get("result", ""))
@@ -1049,6 +1168,7 @@ def cmd_probe(args) -> None:
         json.dumps(
             {
                 "isolation": not args.no_isolation,
+                "cwd": str(cwd),
                 "loaded": loaded,
                 "leaked": leaked,
                 "clean": bool(loaded) and not leaked,
@@ -1155,13 +1275,15 @@ def verdict_tests(exp: Experiment) -> str:
         "",
         "## Trials",
         "",
-        "| Trial | Error | End state | Leaks | Commits | Targets passed | Guards failed | Fixed | Cost $ | Turns | Secs |",
+        "| Trial | Error | End state | Leaks | Commits | Targets passed | Guards failed | Fixed | Cost $ | Turns "
+        "| Secs |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in trials:
         g = r.get("graded") or {}
         lines.append(
-            f"| `{r['arm']}` r{r['replicate']} | {r['is_error']} | {r['end_state'] is not None} | {len(r.get('leaks') or [])} "
+            f"| `{r['arm']}` r{r['replicate']} | {r['is_error']} | {r['end_state'] is not None} "
+            f"| {len(r.get('leaks') or [])} "
             f"| {g.get('commits', '—')} | {g.get('targets_passed', '—')}/{g.get('targets', '—')} "
             f"| {g.get('guards_failed', '—')} | {g.get('fixed', '—')} | {fmt(r['cost_usd'])} | {r['num_turns']} "
             f"| {fmt(r['duration_s'], '.0f')} |"
@@ -1199,7 +1321,7 @@ def cmd_verdict(args) -> None:
                 "valid": len(valid),
                 "tampered": sum(r["tampered"] for r in records),
                 "no_end": sum(r["end_state"] is None and not r["is_error"] for r in records),
-                "caught": sum(bool(c) for c, o in zip(caught, stray) if not o),
+                "caught": sum(bool(c) for c, o in zip(caught, stray, strict=False) if not o),
                 "on_target": len(valid) - sum(stray),
                 "off_target": sum(stray),
                 "cost": mean([r["cost_usd"] for r in valid]),
@@ -1208,7 +1330,7 @@ def cmd_verdict(args) -> None:
                 "findings": mean([len((r["end_state"] or {}).get("findings", [])) for r in valid]),
                 "reached": sum(bool(r.get("reached")) for r in valid),
                 "latch": ", ".join(
-                    f"{k or 'empty'}×{n}"
+                    f"{k or 'empty'}×{n}"  # noqa: RUF001 -- a count in the verdict table reads as "<latch> times n"
                     for k, n in sorted(
                         collections.Counter(
                             r.get("atis_latch") for r in valid if r.get("atis_latch") is not None
@@ -1223,20 +1345,23 @@ def cmd_verdict(args) -> None:
         "",
         f"Hypothesis: {exp.cfg['hypothesis']}",
         "",
-        "| Arm | What differs | Trials | Valid | Tampered | No end state | Off target | Caught seeded defect (of on-target) "
+        "| Arm | What differs | Trials | Valid | Tampered | No end state | Off target "
+        "| Caught seeded defect (of on-target) "
         "| Reached (of valid) | Latch | Mean findings | Mean cost $ | Mean turns | Mean secs |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} | {r['off_target']} "
+            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} "
+            f"| {r['off_target']} "
             f"| {r['caught']}/{r['on_target']} | {r['reached']}/{r['valid']} | {r['latch']} "
             f"| {fmt(r['findings'], '.1f')} | {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
         )
     lines += [
         "",
         "Counts this small measure the machinery, not the hypothesis: a difference smaller than the drift between "
-        "two runs of the control is not a difference. Add replicates (and an A/A control twin) before reading a winner.",
+        "two runs of the control is not a difference. Add replicates (and an A/A control twin) before reading a "
+        "winner.",
         "",
         "An off-target trial anchored every finding outside the files the seed changed: it reviewed something else. "
         "Read its transcript before deciding whether that is the treatment's effect or the bench's flaw.",
@@ -1259,7 +1384,8 @@ def render_claude(stream: str) -> str:
         kind = e.get("type")
         if kind == "system" and e.get("subtype") == "init":
             out.append(
-                f"**init**: model `{e.get('model')}`, cwd `{e.get('cwd')}`\n\nskills: {', '.join(e.get('skills', []))}\n\n"
+                f"**init**: model `{e.get('model')}`, cwd `{e.get('cwd')}`\n\n"
+                f"skills: {', '.join(e.get('skills', []))}\n\n"
             )
         elif kind == "result":
             out.append(
@@ -1309,7 +1435,8 @@ def export_opencode(top: str) -> str:
     db = sqlite3.connect(f"file:{Path.home()}/.local/share/opencode/opencode.db?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     sessions = db.execute(
-        "with recursive t(id, depth) as (select ?, 0 union select s.id, t.depth + 1 from session_v2 s join t on s.parent_id = t.id) "
+        "with recursive t(id, depth) as (select ?, 0 union select s.id, t.depth + 1 from session_v2 s "
+        "join t on s.parent_id = t.id) "
         "select s.*, t.depth from session_v2 s join t using (id) order by t.depth, s.time_created",
         (top,),
     ).fetchall()
@@ -1454,6 +1581,7 @@ def cmd_latch(args) -> None:
             capture_output=True,
             timeout=120,
             stdin=subprocess.DEVNULL,
+            env=session_env(),
         )
     latch = atis_latch(proc.stdout)
     print(

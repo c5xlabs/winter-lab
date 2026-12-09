@@ -16,9 +16,18 @@ User-level settings carry plugins and hooks that are part of no arm's definition
 `--setting-sources project,local`. User-level `~/.claude/CLAUDE.md`, if one exists, is not excluded by that flag and
 primes every arm alike — keep the lab host's free of one.
 
-`lab.py probe <exp> <arm>` asks a session in a trial env to list every instruction file it loaded and reports any path
-outside the arm. Run it once per experiment before the first wave, and again whenever the harness or the lab changes;
-`--no-isolation` shows what the exclusions are removing.
+Claude Code also hands every session the account's claude.ai connectors (Jira, Slack, Gmail, Drive), whatever
+`--setting-sources` says. A trial acting on its work item will use them: in one trial, an agent following its repo's
+convention that a branch names a ticket filed a real Jira issue as the account's owner. Every session the driver starts
+runs with `ENABLE_CLAUDEAI_MCP_SERVERS=false`, unless the experiment sets `account_connectors = true` because connectors
+are what it studies. The trial can still reach anything its shell can: an authenticated `gh`, a cloud or deploy CLI, a
+token in the environment. A bench whose repo carries deploy or forge commands denies them in `disallowed_tools`, or runs
+on a host without those credentials.
+
+`lab.py probe <exp> <arm>` asks a session in a trial env, started where a trial starts (`[bench].cwd`, else the arm
+root), to list every instruction file it loaded and reports any path outside the arm. Run it once per experiment before
+the first wave, and again whenever the harness or the lab changes; `--no-isolation` shows what the exclusions are
+removing.
 
 ## Arm identity
 

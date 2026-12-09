@@ -66,7 +66,8 @@ run also give the trials before and after the edit different arms under one name
 
 **Detect.** `git status` dirty in an arm workspace or any of its extensions. An arm whose `fingerprint` differs from its
 `results/arm-<arm>.json`. An extension variant pushed to a remote rather than served from the lab. To change an
-extension's content, declare it a `[[repo]]` variant ([experiments.md](./experiments.md#lab-local-repositories)).
+extension's or a project repository's content, declare it a `[[repo]]` variant
+([experiments.md](./experiments.md#lab-local-repositories)).
 
 ## The bench
 
@@ -121,7 +122,8 @@ the remaining exposure.
 
 **Rule.** Run trials with the fleet worker's own posture unless that posture is the variable:
 
-- start at the arm workspace's root, naming the trial env by absolute path;
+- start where the real session starts, naming the trial env by absolute path: the arm workspace's root for a fleet
+  worker, `[bench].cwd` for a session that really starts inside the trial env;
 - show no budget;
 - use the fleet's permission mode;
 - persist sessions;
@@ -135,7 +137,8 @@ the feature env skips the routing a worker reads from the root. Without thinking
 what a trial did but not why.
 
 **Detect.** `budget_usd_per_trial` set; `permission_mode` or `setting_sources` changed without being the variable; a
-Claude record whose transcript `init.cwd` is not the arm root; a record with no `atis_latch` field.
+Claude record whose transcript `init.cwd` is not the bench's start (`[bench].cwd`, else the arm root); a record with no
+`atis_latch` field.
 
 ## Records
 
