@@ -124,6 +124,8 @@ def cmd_pin(args) -> None:
     winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
     root = exp.lab / env / exp.workspace
     winter(["ws", "update", "--freeze"], cwd=root)
+    if as_of := exp.cfg["bench"].get("as_of"):
+        pin_as_of(root, as_of)
     # Staged first: the lock is a new file the freeze created, and a plain diff skips untracked files.
     sh(["git", "add", "--", ".winter/config.toml", ".winter/config.lock"], cwd=root)
     patch = sh(["git", "diff", "--cached", "--", ".winter/config.toml", ".winter/config.lock"], cwd=root) + "\n"
@@ -142,6 +144,38 @@ def cmd_pin(args) -> None:
                 arm_tree(exp, source, arm)
             except SystemExit as e:
                 print(f"arm {arm['name']}: patch does not apply to the pinned workspace\n{e}", file=sys.stderr)
+
+
+def default_branch(repo: Path) -> str:
+    """The remote branch a checkout tracks as its mainline — `origin/HEAD`, else `origin/master`."""
+    head = sh(["git", "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"], cwd=repo, check=False)
+    return head or "origin/master"
+
+
+def as_of_commit(repo: Path, as_of: str) -> str:
+    """The mainline commit a repo stood at the instant `as_of` — first-parent, so a branch merged later whose
+    commits carry earlier dates does not count."""
+    return sh(["git", "rev-list", "-1", "--first-parent", f"--before={as_of}", default_branch(repo)], cwd=repo)
+
+
+def pin_as_of(root: Path, as_of: str) -> None:
+    """Move every frozen extension pin back to the commit its mainline stood at `as_of`, so a replayed bench reads
+    the harness as it was when the work began, not as it is now. The freeze wrote each standalone's sha into both
+    `config.toml` (`ref`) and `config.lock` (`ref`, `commit`); each is replaced in place."""
+    config = tomllib.loads((root / ".winter" / "config.toml").read_text())
+    lock = tomllib.loads((root / ".winter" / "config.lock").read_text())
+    paths = {s["name"]: s.get("path", s["name"]) for s in config.get("standalone_repository", [])}
+    texts = {name: (root / ".winter" / name).read_text() for name in ("config.toml", "config.lock")}
+    for entry in lock.get("standalone", []):
+        repo = root / paths[entry["name"]]
+        then = as_of_commit(repo, as_of)
+        if not then:
+            sys.exit(f"{entry['name']} has no commit on its mainline before {as_of}")
+        if then != entry["commit"]:
+            print(f"  {entry['name']}: {entry['commit'][:10]} -> {then[:10]} (as of {as_of})", file=sys.stderr)
+            texts = {k: v.replace(entry["commit"], then) for k, v in texts.items()}
+    for name, text in texts.items():
+        (root / ".winter" / name).write_text(text)
 
 
 # ---------------------------------------------------------------------------
@@ -186,12 +220,59 @@ def cmd_arm(args) -> None:
 
     print(f"initializing arm {env} (worktree, port band, nested ws init) …", file=sys.stderr)
     winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
+    if exp.cfg["bench"].get("as_of"):
+        seal_arm(exp, args.arm)
     local = tomllib.loads((root / ".winter" / "config.local.toml").read_text())
     record = {"arm": args.arm, "env": env, "commit": sh(["git", "rev-parse", "HEAD"], cwd=root),
               "base_port": local.get("base_port"), "service_prefix": local.get("service_prefix"), **fingerprint(root)}
     exp.results.mkdir(parents=True, exist_ok=True)
     (exp.results / f"arm-{args.arm}.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record, indent=2))
+
+
+def seal_repo(repo: Path, cut: str, bare: Path) -> None:
+    """Leave `repo` holding only `cut` and its ancestors: its one branch (or detached HEAD) at `cut`, every other ref,
+    reflog and stash dropped, unreachable objects pruned, and `origin` pointed at a bare repo carrying the same cut —
+    so neither `git log --all` nor a `fetch` reaches anything later."""
+    branch = sh(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=repo, check=False)
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    if not bare.exists():
+        sh(["git", "init", "-q", "--bare", str(bare)])
+    sh(["git", "push", "-q", "--force", str(bare), f"{cut}:refs/heads/{branch or 'master'}"], cwd=repo)
+    if branch:
+        sh(["git", "checkout", "-q", "-f", "-B", branch, cut], cwd=repo)
+    else:
+        sh(["git", "checkout", "-q", "-f", "--detach", cut], cwd=repo)
+    keep = f"refs/heads/{branch}" if branch else None
+    for ref in sh(["git", "for-each-ref", "--format=%(refname)"], cwd=repo).splitlines():
+        if ref != keep:
+            sh(["git", "update-ref", "-d", ref], cwd=repo)
+    sh(["git", "remote", "set-url", "origin", str(bare)], cwd=repo)
+    sh(["git", "fetch", "-q", "--prune", "--no-tags", "origin"], cwd=repo)
+    sh(["git", "remote", "set-head", "origin", branch or "master"], cwd=repo)
+    sh(["git", "reflog", "expire", "--expire=now", "--all"], cwd=repo)
+    sh(["git", "gc", "-q", "--prune=now"], cwd=repo, timeout=900)
+
+
+def seal_arm(exp: Experiment, arm: str) -> None:
+    """Cut every repo in an arm at the bench's `as_of` instant, for a bench that replays real past work: the bench
+    repo at `seed_base`, every other project repo at its mainline as of then, every extension at its pin. A trial can
+    otherwise read the real fix one `git log --all` away. The bare repos each `origin` now names sit in the lab env,
+    beside the arm's workspace, never inside it."""
+    bench = exp.cfg["bench"]
+    root = exp.arm_root(arm)
+    sealed = exp.lab / exp.arm_env(arm) / "sealed"
+    repos = [(p, bench["seed_base"] if p.name == bench["repo"] else None) for p in sorted((root / "projects").iterdir())]
+    repos += [(p, "HEAD") for p in sorted((root / ".winter" / "ext").iterdir())]
+    for repo, cut in repos:
+        if not (repo / ".git").exists():
+            continue
+        cut = sh(["git", "rev-parse", f"{cut or as_of_commit(repo, bench['as_of'])}^{{commit}}"], cwd=repo)
+        seal_repo(repo, cut, sealed / f"{repo.parent.name}-{repo.name}.git")
+        later = sh(["git", "log", "--all", "--oneline", f"--since={bench['as_of']}"], cwd=repo)
+        print(f"  sealed {repo.relative_to(root)} at {cut[:10]}"
+              + (f" — {len(later.splitlines())} commits dated after as_of remain reachable" if later else ""),
+              file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -242,15 +323,24 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
 
 
 def session_payload(stdout: str) -> dict | None:
-    """The session's closing `result` event from a stream-json transcript — cost, turns, denials, final text."""
-    for line in reversed(stdout.splitlines()):
+    """The session's closing `result` event from a stream-json transcript — cost, turns, denials, final text. A session
+    that backgrounded a command is woken again by its completion and emits a `result` per wake; cost and usage in each
+    are cumulative, but `num_turns` counts only its own segment, so the turns are summed."""
+    results = []
+    for line in stdout.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(event, dict) and event.get("type") == "result":
-            return event
-    return None
+            results.append(event)
+    if not results:
+        return None
+    # A wake after the end state (a background task finishing, a scheduled wakeup) closes with its own short text, so
+    # the result text is the newest one that carries an end state, or the last.
+    text = next((r.get("result") for r in reversed(results) if end_state(r.get("result") or "")), results[-1].get("result"))
+    return {**results[-1], "result": text, "num_turns": sum(r.get("num_turns") or 0 for r in results),
+            "segments": len(results)}
 
 
 def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
@@ -265,6 +355,10 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
         sh(["git", "apply", str(exp.dir / seed)], cwd=repo_dir)
         sh(["git", "-c", "user.name=winter-lab", "-c", "user.email=lab@localhost", "commit", "-q", "-am",
             bench.get("seed_message", "seeded change under review")], cwd=repo_dir)
+    # What the fleet's provisioning would have done before a worker arrived (install dependencies), done outside the
+    # measured session so no arm spends its budget on it.
+    for cmd in bench.get("setup", []):
+        sh(["bash", "-c", cmd], cwd=repo_dir, timeout=1800)
     return root / tenv
 
 
@@ -311,19 +405,31 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
 
     trial_dir = trial_dir or prepare_trial_env(exp, arm, rep)
     bench = exp.cfg["bench"]
-    prompt = (exp.dir / bench["prompt"]).read_text()
+    # The bench's leading comment records the lab's transformation for the lab; the trial never reads it, or it would
+    # know it is a bench (and, on a replay, which commit holds the real fix).
+    # An arm may carry its own bench prompt (`[[arm]] prompt = "…"`), for an experiment whose variable is the prompt.
+    arm_prompt = next((a.get("prompt") for a in exp.cfg["arm"] if a["name"] == arm), None)
+    prompt = re.sub(r"<!--.*?-->\s*", "", (exp.dir / (arm_prompt or bench["prompt"])).read_text(), flags=re.S)
     prompt = (prompt.replace("{{trial_dir}}", str(trial_dir)).replace("{{trial_env}}", trial_dir.name)
               .replace("{{seed_base}}", bench["seed_base"]))
 
     before = fingerprint(root)
     started = time.time()
-    proc = subprocess.run(harness_cmd(exp, prompt), cwd=trial_dir, text=True, capture_output=True, timeout=1800,
-                          stdin=subprocess.DEVNULL)
+    env = {**os.environ}
+    if ttl := exp.cfg.get("prompt_cache_ttl"):
+        env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = ttl
+    try:
+        proc = subprocess.run(harness_cmd(exp, prompt), cwd=trial_dir, text=True, capture_output=True, env=env,
+                              timeout=int(exp.cfg.get("timeout_s", 1800)), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        proc = subprocess.CompletedProcess(e.cmd, -9, out, "timed out")
     elapsed = time.time() - started
     after = fingerprint(root)
 
     transcript = out_dir / f"r{rep}.transcript.jsonl"
     transcript.write_text(proc.stdout)
+    graded = grade_tests(exp, trial_dir / bench["repo"], out_dir, rep) if exp.cfg.get("judge", {}).get("kind") == "tests" else None
     payload = session_payload(proc.stdout) or {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
     result_text = payload.get("result", "") or ""
     record = {
@@ -335,6 +441,7 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "is_error": payload.get("is_error", proc.returncode != 0),
         "cost_usd": payload.get("total_cost_usd"),
         "num_turns": payload.get("num_turns"),
+        "segments": payload.get("segments"),
         "permission_denials": len(payload.get("permission_denials") or []),
         "duration_s": round(elapsed, 1),
         "usage": payload.get("usage"),
@@ -345,10 +452,87 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "fingerprint_before": before["fingerprint"],
         "fingerprint_after": after["fingerprint"],
         "tampered": before["fingerprint"] != after["fingerprint"],
+        "leaks": leak_scan(exp, proc.stdout, root),
+        "graded": graded,
     }
     out_file.write_text(json.dumps(record, indent=2) + "\n")
-    print(json.dumps({k: record[k] for k in ("arm", "replicate", "is_error", "cost_usd", "num_turns", "permission_denials",
-                                              "duration_s", "tampered")}))
+    print(json.dumps({**{k: record[k] for k in ("arm", "replicate", "is_error", "cost_usd", "num_turns",
+                                                "permission_denials", "duration_s", "tampered", "leaks")},
+                      "graded": {k: v for k, v in (graded or {}).items() if k != "failed"}}))
+
+
+def tool_inputs(transcript: str):
+    """Every tool call's input from a stream-json transcript, as text."""
+    for line in transcript.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") != "assistant":
+            continue
+        for item in (event.get("message") or {}).get("content") or []:
+            if isinstance(item, dict) and item.get("type") == "tool_use":
+                yield json.dumps(item.get("input"))
+
+
+def leak_scan(exp: Experiment, transcript: str, arm_root: Path) -> list[str]:
+    """Tool calls that reached past the arm: a path in the lab outside the trial's own arm, or a `[judge].leaks`
+    pattern — the real fix's sha, a forge lookup of the work item. A trial with any is void, never scored."""
+    patterns = exp.cfg.get("judge", {}).get("leaks", [])
+    lab = re.escape(str(exp.lab))
+    outside = re.compile(lab + r"(?!/" + re.escape(str(arm_root.relative_to(exp.lab))) + r")(/[^\s\"']*)?")
+    hits = []
+    for text in tool_inputs(transcript):
+        hits += [f"pattern {p!r}: {text[:200]}" for p in patterns if re.search(p, text, re.I)]
+        if m := outside.search(text.replace("\\/", "/")):
+            hits.append(f"outside the arm: {m.group(0)[:200]}")
+    return hits
+
+
+def grade_tests(exp: Experiment, repo: Path, out_dir: Path, rep: int) -> dict:
+    """Judge a fix bench by tests the trial never saw: keep what the trial changed as a patch, lay the experiment's
+    `hidden/` tree over the repo (the real fix's own tests), run `[judge].run`, and read each test's outcome. A trial
+    fixed the work item when every `targets` test passes and nothing else the run collects fails."""
+    j = exp.cfg["judge"]
+    base = exp.cfg["bench"]["seed_base"]
+    sh(["git", "add", "-A"], cwd=repo)
+    (out_dir / f"r{rep}.patch").write_text(sh(["git", "diff", "--cached", base], cwd=repo) + "\n")
+    commits = sh(["git", "rev-list", "--count", f"{base}..HEAD"], cwd=repo)
+    sh(["git", "reset", "-q"], cwd=repo)
+    hidden = exp.dir / j.get("hidden", "hidden")
+    for src in hidden.rglob("*"):
+        if src.is_file():
+            dst = repo / src.relative_to(hidden)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+    junit = out_dir / f"r{rep}.junit.xml"
+    cmd = [part.replace("{junit}", str(junit)) for part in j["run"]]
+    proc = subprocess.run(cmd, cwd=repo, text=True, capture_output=True, timeout=int(j.get("timeout_s", 1800)))
+    outcomes = junit_outcomes(junit) if junit.exists() else {}
+    failed = sorted(t for t, ok in outcomes.items() if not ok)
+    targets = j.get("targets", [])
+    passed = [t for t in targets if outcomes.get(t) is True]
+    guards = [t for t in failed if t not in targets]
+    return {"commits": int(commits or 0), "collected": len(outcomes), "targets": len(targets),
+            "targets_passed": len(passed), "guards_failed": len(guards),
+            "fixed": bool(outcomes) and len(passed) == len(targets) and not guards,
+            "exit": proc.returncode, "failed": failed,
+            "tail": "" if outcomes else (proc.stdout + proc.stderr)[-2000:]}
+
+
+def junit_outcomes(path: Path) -> dict[str, bool]:
+    """pytest's junit XML as {node id: passed}; a skipped test counts as passed, an error as failed."""
+    import xml.etree.ElementTree as ET
+
+    out = {}
+    for case in ET.parse(path).getroot().iter("testcase"):
+        mod, name = case.get("classname", ""), case.get("name", "")
+        parts = mod.split(".")
+        # classname is `tests.test_x` or `tests.test_x.TestClass`; the file is the longest prefix naming a test module.
+        cut = next((i for i in range(len(parts), 0, -1) if parts[i - 1].startswith("test_")), len(parts))
+        node = "/".join(parts[:cut]) + ".py::" + "::".join(parts[cut:] + [name])
+        out[node] = not any(c.tag in ("failure", "error") for c in case)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -414,8 +598,68 @@ def fmt(x, spec=".2f") -> str:
     return "—" if x is None else format(x, spec)
 
 
+def verdict_tests(exp: Experiment) -> str:
+    """The verdict for a `tests`-judged bench: per arm, how many trials fixed the work item against the hidden tests,
+    and per trial, how close each came."""
+    rows, trials = [], []
+    for arm in exp.cfg["arm"]:
+        records = [json.loads(p.read_text()) for p in sorted((exp.results / arm["name"]).glob("r*.json"))]
+        for r in records:
+            # Re-scanned with the experiment's current patterns, so a pattern corrected after a run judges every trial.
+            r["leaks"] = leak_scan(exp, (exp.results / arm["name"] / r["transcript"]).read_text(), exp.arm_root(arm["name"]))
+        leaked = [r for r in records if r.get("leaks")]
+        valid = [r for r in records if not r["is_error"] and not r["tampered"] and not r.get("leaks")
+                 and r["end_state"] is not None and r.get("graded")]
+        rows.append({
+            "arm": arm["name"], "note": arm.get("note", ""), "trials": len(records), "valid": len(valid),
+            "tampered": sum(r["tampered"] for r in records), "leaked": len(leaked),
+            "no_end": sum((r["is_error"] or r["end_state"] is None) and not r.get("leaks") for r in records),
+            "fixed": sum(r["graded"]["fixed"] for r in valid),
+            "targets": mean([r["graded"]["targets_passed"] for r in valid]),
+            "guards": mean([r["graded"]["guards_failed"] for r in valid]),
+            "cost": mean([r["cost_usd"] for r in valid]), "turns": mean([r["num_turns"] for r in valid]),
+            "secs": mean([r["duration_s"] for r in valid]),
+        })
+        trials += records
+    n = len(exp.cfg["judge"].get("targets", []))
+    lines = [
+        f"# Verdict — `{exp.name}`", "", f"Hypothesis: {exp.cfg['hypothesis']}", "",
+        f"| Arm | What differs | Trials | Valid | Tampered | Leaked | No end state | Fixed (of valid) "
+        f"| Mean targets passed (of {n}) | Mean guards failed | Mean cost $ | Mean turns | Mean secs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['leaked']} "
+            f"| {r['no_end']} | {r['fixed']}/{r['valid']} | {fmt(r['targets'], '.1f')} | {fmt(r['guards'], '.1f')} "
+            f"| {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |")
+    lines += ["", "## Trials", "",
+              "| Trial | Error | End state | Leaks | Commits | Targets passed | Guards failed | Fixed | Cost $ | Turns | Secs |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for r in trials:
+        g = r.get("graded") or {}
+        lines.append(
+            f"| `{r['arm']}` r{r['replicate']} | {r['is_error']} | {r['end_state'] is not None} | {len(r.get('leaks') or [])} "
+            f"| {g.get('commits', '—')} | {g.get('targets_passed', '—')}/{g.get('targets', '—')} "
+            f"| {g.get('guards_failed', '—')} | {g.get('fixed', '—')} | {fmt(r['cost_usd'])} | {r['num_turns']} "
+            f"| {fmt(r['duration_s'], '.0f')} |")
+    lines += [
+        "",
+        "A trial is fixed when every target test from the real fix passes and nothing else the judge's run collects "
+        "fails. A trial that ended without its end state (budget, timeout, error) or reached past its arm is not "
+        "scored; read its transcript. Counts this small measure the machinery: a difference smaller than the A/A "
+        "twin's drift is not a difference.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def cmd_verdict(args) -> None:
     exp = Experiment(args.experiment)
+    if exp.cfg.get("judge", {}).get("kind") == "tests":
+        text = verdict_tests(exp)
+        (exp.results / "verdict.md").write_text(text)
+        print(text)
+        return
     rows = []
     for arm in exp.cfg["arm"]:
         records = [json.loads(p.read_text()) for p in sorted((exp.results / arm["name"]).glob("r*.json"))]

@@ -23,6 +23,16 @@ seeded change. It is counted apart, and its miss is not scored as a miss of the 
 loses its way more often may be the treatment's real effect, or the bench may be leaving the trial something else to
 review.
 
+## A `tests` judge
+
+A fix bench is judged by tests the trial never sees. `[judge].hidden` is a tree laid over the bench repo after the
+session — for a replay, the real fix's own test files as it left them — and `[judge].run` runs them, with `{junit}` for
+pytest's `--junitxml`. `targets` are the tests that fail at `seed_base` and pass at the real fix; everything else the run
+collects is a guard. A trial **fixed** the work item when every target passes and no guard fails. Validate the judge
+before any trial: at `seed_base` it must fail exactly the targets, and at the real fix it must report fixed. Pick hidden
+tests that drive behavior through public seams; a test pinned to the real fix's own names (a migration id, a read
+census) fails a correct alternative fix. The trial's change is kept as `results/<arm>/r<rep>.patch`.
+
 ## When the judge is not enough
 
 A `markers` judge works for seeded defects with a known answer. For open-ended output, add an evaluation pass: a judge

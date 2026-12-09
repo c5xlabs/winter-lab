@@ -15,6 +15,8 @@ harness = "claude"
 model = "claude-sonnet-5-5"        # a full ID, never an alias — see models-and-cost.md
 budget_usd_per_trial = 1.50                                        # the harness stops itself here
 replicates = 2                                                     # waves; each wave runs every arm once
+# timeout_s = 1800                                                 # wall clock per session; a fix bench needs more
+# prompt_cache_ttl = "5m"                                          # CLAUDE_CODE_PROMPT_CACHE_TTL for every trial
 # setting_sources = "project,local"                                # default: user settings never reach a trial
 # isolate_lab_context = true                                       # default: lab CLAUDE.md/AGENTS.md excluded
 # permission_mode = "bypassPermissions"                            # default: the fleet workers' own posture
@@ -25,11 +27,15 @@ repo = "blizzard"                   # the arm's project repo the seed lands in
 seed_base = "<full sha>"            # the commit the trial env's repo is reset to before seeding
 seed = "seed.patch"                 # applied and committed as the change the bench works on
 seed_message = "…"                  # the seeded commit's message — the work item's stated intent
+# as_of = "<ISO instant>"           # a replay: pin extensions and seal every repo as of then (isolation.md)
+# setup = ["uv sync -q"]            # run in the bench repo before the session — what provisioning would do
 # allowed_tools = ["Read", "Grep"]  # optional allowlist; narrows the bench below the fleet's posture
 
 [judge]
 kind = "markers"                    # every regex must match the end state or result text
 markers = ["…"]
+# kind = "tests"                    # a fix bench: hidden tests, a run command, targets (verdict.md)
+# leaks = ["…"]                     # a tool call matching one voids the trial (isolation.md)
 
 [[arm]]
 name = "a"
@@ -60,7 +66,8 @@ bench's `git -C blizzard show HEAD` from the wrong directory, landed on the arm 
 turns finding the seeded repo. A wandering trial costs more and is noisier, and it hides a real effect if the treatment
 changes how well the agent finds its way.
 
-Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. A bench whose node resumes a session
+Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. The driver strips HTML comments
+before sending the prompt, so the trial never reads it. A bench whose node resumes a session
 begun upstream cannot be seeded faithfully; say so in the hypothesis rather than pretend.
 
 ## Arms
@@ -82,3 +89,11 @@ A bench that reviews a change can measure what a gate misses: plant one defect i
 contract or tests rule out, and write `[judge].markers` that match a finding naming it. Make the defect plausible —
 inside an otherwise sensible change, under a commit message that argues for the change — or the bench measures attention
 to the obvious.
+
+## Replaying real work
+
+The strongest bench is a real chunk replayed: its work item (the forge issue the hub ingested) verbatim as the prompt,
+`seed_base` the parent of its real fix, `as_of` the fix's commit instant, and a `tests` judge built from the fix's own
+tests. Strip the runner plumbing (artifact reads, pushes, declarations) and end on a local commit plus a JSON summary.
+Pick a fix whose tests drive behavior through public seams, and check the workspace commit (`base`) for anything that
+describes the fix. replay-715 is the worked example.
