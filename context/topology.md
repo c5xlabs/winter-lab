@@ -36,30 +36,31 @@ Because the pins live in the experiment folder, an arm can be rebuilt on any mac
 
 `lab.py arm` builds the arm's tree — `base` + `pins.patch` + the arm's patch — in a throwaway index, commits it as the
 lab (a parentless commit with the same neutral message in every arm; see
-[isolation.md — Arm identity](./isolation.md#arm-identity)), and points the branch named for the env (`<exp>-<arm>`) at
-that commit. Then `winter ws init <exp>-<arm>` does the rest, because winter checks out an existing env-named branch:
+[isolation.md — Arm identity](./isolation.md#arm-identity)), and points the branch named for the env at that commit. The
+env name is opaque, `w` plus a digest of the experiment and arm names ([isolation.md](./isolation.md#arm-identity)).
+Then `winter ws init <env>` does the rest, because winter checks out an existing env-named branch:
 
-1. The env's worktree `<exp>-<arm>/<workspace>/` on that branch — a linked git worktree, whose exclude blocks winter
-   keeps to that worktree alone.
+1. The env's worktree `<env>/<workspace>/` on that branch — a linked git worktree, whose exclude blocks winter keeps to
+   that worktree alone.
 2. The entry's `cmd` (`mise trust`), run without the lab CLI's own environment.
 3. The delegated keys in the arm's `.winter/config.local.toml`: `base_port` is the lab env's port base, `service_prefix`
-   is `lab-<exp>-<arm>`, `envs_per_workspace` is `envs + 1`, and `[git]` is inherited from the lab's overlay. Nothing
-   else from the lab's overlay reaches an arm.
+   is `lab-<env>`, `envs_per_workspace` is `envs + 1`, and `[git]` is inherited from the lab's overlay. Nothing else
+   from the lab's overlay reaches an arm.
 4. A bare `winter ws init` inside the arm: its projects, its extensions at their pins, its `AGENTS.winter.md`.
 
 An arm's port footprint is `(envs + 2) × 20`, and winter refuses an env whose nested footprint exceeds the lab's
 `ports_per_env`. Raise both together. `lab.py` refuses an experiment whose `replicates + 1` exceeds `envs`.
 
 Re-running `arm` on a materialized arm re-runs `winter ws init` if the arm is still the same tree, and refuses if it is
-not. To re-cut an arm, run `winter ws destroy <exp>-<arm> --force` first. The `--force` is needed because the arm's lab
-commit is never pushed, so winter counts it as unpushed work.
+not. To re-cut an arm, run `winter ws destroy <env> --force` first. The `--force` is needed because the arm's lab commit
+is never pushed, so winter counts it as unpushed work.
 
 ## Trials are the arm's own feature envs
 
 A trial runs in `t<rep>`, created with the arm's own `winter ws init t<rep>`, inside the arm's port band. The bench
-repo's worktree is reset to `seed_base` and the seed committed on top. The harness's working directory is the trial env,
-so the arm's `CLAUDE.md` is the nearest ancestor and the trial sees the arm's workspace exactly as an agent in a feature
-env of that workspace would.
+repo's worktree is reset to `seed_base` and the seed committed on top. The harness's working directory is the arm
+workspace's root, as a fleet worker's is, and the bench names the trial env by absolute path (`{{trial_dir}}`). The
+trial sees the arm's routing from the root down, exactly as a worker would.
 
 Provisioning and services are not run by the driver; a bench that needs a running stack provisions its trial env with
 the arm's own `winter provision t<rep>` and `winter service up t<rep>`.

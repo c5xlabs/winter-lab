@@ -1,7 +1,9 @@
 # Designing an experiment
 
-An experiment is a folder `experiments/<name>/` in the lab. Its name becomes part of every arm's env name, so keep it
-short and kebab-case.
+An experiment is a folder `experiments/<name>/` in the lab, named for its question
+([rules.md](./rules.md#name-the-experiment-for-its-question-labhypothesis-name)). It holds `experiment.toml`, the bench,
+any arm patches, and a `README.md` that explains it (`lab:experiment-readme`). Every finished experiment satisfies
+[rules.md](./rules.md); the `review` skill checks it.
 
 ## `experiment.toml`
 
@@ -11,9 +13,11 @@ hypothesis = "One sentence the verdict can support or fail to support."
 workspace = "blizzard-workspace"    # the lab's nested = true project repo; the arm's directory name
 base = "<full sha>"                 # the workspace commit every arm is cut from (any rev the source checkout resolves)
 
+factors = ["treatment", "model"]   # the arm settings results are laid out by: results/<treatment>/<model>/<n>.json
+
 harness = "claude"
 model = "claude-sonnet-5-5"        # a full ID, never an alias — see models-and-cost.md
-budget_usd_per_trial = 1.50                                        # the harness stops itself here
+# budget_usd_per_trial = 1.50                                      # unset by default: Claude Code shows it to the model
 replicates = 2                                                     # waves; each wave runs every arm once
 # timeout_s = 1800                                                 # wall clock per session; a fix bench needs more
 # prompt_cache_ttl = "5m"                                          # CLAUDE_CODE_PROMPT_CACHE_TTL for every trial
@@ -21,7 +25,9 @@ replicates = 2                                                     # waves; each
 # isolate_lab_context = true                                       # default: lab CLAUDE.md/AGENTS.md excluded
 # permission_mode = "bypassPermissions"                            # default: the fleet workers' own posture
 # effort = "medium"                                                # reasoning effort
-# subagents_follow_arm = true                                      # bind every workspace subagent to the arm's model
+# subagents_follow_arm = true                                      # bind every named workspace agent to the arm's model
+# [subagents]                                                      # …or to one fixed model per harness
+# claude = { model = "claude-haiku-5-5", effort = "low" }
 # disallowed_tools = ["WebFetch", "WebSearch"]                     # Claude Code; OpenCode takes [opencode_config]
 
 [bench]
@@ -32,6 +38,7 @@ seed = "seed.patch"                 # applied and committed as the change the be
 seed_message = "…"                  # the seeded commit's message — the work item's stated intent
 # as_of = "<ISO instant>"           # a replay: pin extensions and seal every repo as of then (isolation.md)
 # setup = ["uv sync -q"]            # run in the bench repo before the session — what provisioning would do
+# seed_author = "Name <email>"      # the seeded commit's author; default a neutral worker identity
 # allowed_tools = ["Read", "Grep"]  # optional allowlist; narrows the bench below the fleet's posture
 
 [judge]
@@ -39,14 +46,18 @@ kind = "markers"                    # every regex must match the end state or re
 markers = ["…"]
 # kind = "tests"                    # a fix bench: hidden tests, a run command, targets (verdict.md)
 # leaks = ["…"]                     # a tool call matching one voids the trial (isolation.md)
+# [judge.reached]                   # label = regex over every tool call's input, subagents included; each record
+# process = "methodology/.*/process\\.md"   # lists the labels it hit, and the verdict counts trials that hit any
 
 [[arm]]
 name = "a"
 note = "control"
+treatment = "baseline"              # a value for every factor; a factor may also be a setting (model, effort, harness)
 
 [[arm]]
 name = "b"
 note = "what differs, in a few words"
+treatment = "no-context"
 patch = "arms/b.patch"              # a diff against the pinned workspace: base + pins.patch
 ```
 
@@ -57,28 +68,61 @@ An OpenCode model is `provider/model`. With `subagents_follow_arm`, the driver w
 `[agent_model_overrides]` to its `config.local.toml`, so a trial that delegates stays on the model under test; each
 trial record's `subagents` and `model_usage` show whether it did.
 
-OpenCode on a subscription reports no cost. Give each of its models a `[prices."provider/model"]` table (`input`,
-`cache_read`, `cache_write`, `output`, per MTok) and the driver prices the session tree's tokens.
-`[opencode_config]` is passed to OpenCode as its config, for example `[opencode_config.permission]` to deny web tools.
+OpenCode on a subscription reports no cost. Give each of its models, subagent bindings included, a
+`[prices."provider/model"]` table (`input`, `cache_read`, `cache_write`, `output`, per MTok) and the driver prices the
+session tree's tokens. A model with no published price goes in `unpriced = { "provider/model" = "why" }`, and its trials
+report partial cost (`lab:price-every-model`). `[opencode_config]` is passed to OpenCode as its config, for example
+`[opencode_config.permission]` to deny web tools.
+
+## Lab-local repositories
+
+An arm that needs a repository the workspace fetches from a remote to hold different content, such as an extension whose
+convention is the treatment, gets it from the lab, never from a pushed branch. Declare the repository and its variants,
+each a patch against the pinned commit kept in the experiment folder:
+
+```toml
+[[repo]]
+name = "winter-workflow"            # a pinned standalone repository of the workspace
+variants = { alias = "repos/winter-workflow/alias.patch" }
+
+[[arm]]
+name = "b"
+repos = { winter-workflow = "alias" }   # an arm naming no variant gets `base`, the pinned commit
+```
+
+`lab.py repos <exp>` builds every variant: the pinned tree with the patch applied, committed with no parent and a fixed
+identity, date, and message, so the same patch yields the same sha on any machine. Each variant gets its own bare repo
+holding only `master`, under the lab's ignored `.winter/lab/repos/` at a digested path. `repos.json` records the shas,
+and a rebuild that differs stops. `lab.py arm` builds them on demand and points the arm's `url`, `ref`, and lock entry
+at its variant. Every arm is served from the lab, `base` included, so arms differ only in content. Write a variant's
+patch with `git diff --cached --binary` in a clone at the pinned commit, so symlinks and renames survive.
 
 ## Scenarios
 
 A scenario is a replayable piece of real work several experiments share: `scenarios/<name>/` in the lab, holding
-`scenario.toml` (the `[bench]` keys `repo`, `seed_base`, `seed`, `seed_message`, `as_of`, `setup`, `work_item`, and any `leaks` patterns), its patch, and
-`work-item.md`. `[bench].scenario = "<name>"` loads it, and the bench prompt's `{{work_item}}` becomes the work item.
+`scenario.toml` (the `[bench]` keys `repo`, `seed_base`, `seed`, `seed_message`, `as_of`, `setup`, `work_item`, and any
+`leaks` patterns), its patch, and `work-item.md`. `[bench].scenario = "<name>"` loads it, and the bench prompt's
+`{{work_item}}` becomes the work item.
 
 ## Turning a graph node into a bench
 
-Start from the node's real prompt (for blizzard, `src/blizzard/hub/graphs/<graph>/prompts/<node>.md` and its
-`.judgement.md`) and transform it in three moves:
+Start from the whole envelope a real session of the node receives (`lab:faithful-envelope`). For blizzard that is the
+runner's preamble (`src/blizzard/runner/harness/prompts/blizzard_preamble.md`), the workspace prompt, the facts table
+(runner, chunk, lease, environment, workdir, repository), then the node's prompt
+(`src/blizzard/hub/graphs/<graph>/prompts/<node>.md`) and its `.judgement.md`. Transform it in three moves:
 
-1. **Keep** the role, the axes, the rules, and the output shape verbatim — the bench must exercise what the fleet really
+1. **Keep** the role, the axes, the rules, and the output shape verbatim. The bench must exercise what the fleet really
    runs.
 2. **Seed** every input the node would read from an upstream node or asset. A `blizzard runner artifact get …` read
-   becomes a fact stated in the prompt or a file in the trial env; the change a node works on becomes `seed.patch`,
-   committed on `seed_base`. Say plainly which inputs do not exist ("there is no plan asset").
-3. **End** wherever the node would publish an asset or render a judgement: the bench prints the asset's content and the
-   chosen exit as one fenced `json` block and stops. Forbid `blizzard runner` outright — it does not exist here.
+   becomes the input stated where the node would have read it, or a file in the trial env. The change a node works on
+   becomes `seed.patch`, committed on `seed_base`. Say plainly which inputs do not exist ("there is no plan asset"), as
+   the real prompt would.
+3. **End** wherever the node would publish an asset or render a judgement. The bench prints the asset's content and the
+   chosen exit as one fenced `json` block and stops.
+
+Each replaced instruction fills its role in the envelope's own voice and never explains itself (`lab:fill-the-role`).
+"The change and the work item are given below" is a filled role; "this is an offline replay, the runner is unavailable"
+tells the trial its work is not real. Leave out the runner verbs rather than forbid them.
 
 Point the bench at its target by absolute path, `{{trial_dir}}/<repo>`: given a relative `git -C <repo> …`, an agent
 will sometimes `cd ..` first. In review-harness-ablation-3 and -4, reviewers in every arm, the control included, ran the
@@ -87,8 +131,8 @@ turns finding the seeded repo. A wandering trial costs more and is noisier, and 
 changes how well the agent finds its way.
 
 Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. The driver strips HTML comments
-before sending the prompt, so the trial never reads it. A bench whose node resumes a session
-begun upstream cannot be seeded faithfully; say so in the hypothesis rather than pretend.
+before sending the prompt, so the trial never reads it. A bench whose node resumes a session begun upstream cannot be
+seeded faithfully; say so in the hypothesis rather than pretend.
 
 ## Arms
 

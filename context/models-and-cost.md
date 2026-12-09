@@ -40,6 +40,13 @@ Published prices on 2026-10-15, per MTok (input / 5m write / 1h write / cache re
 | Haiku 5.5 (prompt ≤ 100k)    | $0.10 | $0.125   | $0.20    | $0.01      | $0.50  |
 | Haiku 5.5 (prompt over 100k) | $0.50 | $0.625   | $1       | $0.05      | $2.50  |
 
+## Never show a trial a budget
+
+`--max-budget-usd` puts a line in the model's context ("USD budget: $0/$5; $5 remaining"), and the Agent tool's own
+guidance already tells a session to weigh token cost before spawning. A Claude trial that sees a budget declines to
+delegate ("reviewing the diff myself … since the budget is tight"); the fleet passes none. The driver passes it only
+when the experiment sets `budget_usd_per_trial`; bound a trial with `timeout_s` instead.
+
 ## Cache lifetime
 
 Claude Code picks the prompt-cache TTL by auth: the 1-hour TTL on a Claude subscription within its included usage, the

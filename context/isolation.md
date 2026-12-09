@@ -33,8 +33,12 @@ arm.
 ## Transcripts
 
 Every trial runs with `--output-format stream-json` and keeps the whole session — every tool call and its output — in
-`results/<arm>/r<rep>.transcript.jsonl` beside its record. When a trial goes somewhere unexpected, read the transcript
-to find out why instead of guessing from its end state.
+`<n>.transcript.jsonl` beside its record, with the prompt it was sent as `<n>.prompt.md`. Sessions persist in the
+harness's own store, so usage tooling counts trial spend and the latch can be read back. OpenCode's JSON stream carries
+only the top session and no reasoning, so the driver also saves the whole session tree from OpenCode's store as
+`<n>.opencode.jsonl`. `lab.py transcript <record>` renders any trial as readable markdown beside it: the prompt, the
+thinking, every tool call and result, and the replies, with subagent turns marked. When a trial goes somewhere
+unexpected, read the transcript to find out why instead of guessing from its end state.
 
 ## Tamper check
 
@@ -43,11 +47,16 @@ content and every standalone's, uncommitted changes included. A trial that chang
 convention, an extension pulled mid-run) records `tampered: true` and the verdict excludes it. Trial envs and project
 repos are outside the fingerprint by design: the bench is allowed to work there.
 
-## Arm names in paths — open
+The fingerprint covers tracked content only. A trial can also write outside its env, for example a test run pointed at
+`--basetemp=../../.winter/…`. Every later trial in the arm then lists those files, and their names can carry another
+trial's vocabulary. The driver compares the arm's untracked paths before and after, records any new one in `strays`, and
+counts the trial tampered. Two trials running side by side in one arm can be blamed for each other's strays.
 
-The arm's env directory is `<exp>-<arm>`, so a trial session working in `…/review-harness-ablation-3-b/…` can read the
-experiment's name and its arm letter off its own working directory, and agents do `cd` to absolute paths. Name arm envs
-opaquely (a short digest per arm) before a bench whose agent might act on what the path says.
+## Names in paths
+
+A trial reads its own working directory, and agents `cd` to absolute paths, so an arm env named for its experiment and
+arm (`…/review-harness-ablation-3-b/…`) told the trial what was under test. The driver names every arm env `w` plus a
+digest of the experiment and arm names. The lab's own directory name stays visible; keep it neutral.
 
 ## Sealing
 
@@ -59,12 +68,12 @@ trial must not be able to reach. Give `[bench].as_of` (the real fix's commit ins
 - `lab.py arm` seals every repo in the arm: the bench repo at `seed_base`, every other project repo at its mainline as
   of `as_of`, every extension at its pin. A sealed repo has one branch at its cut, no other refs, reflog, or stash,
   unreachable objects pruned, and an `origin` that names a bare repo carrying the same cut, kept in the lab env beside
-  the workspace (`<exp>-<arm>/sealed/`). Trial envs are worktrees of sealed checkouts, so they are sealed too. Check it
-  with `git log --all -1 --date-order` and `git cat-file -e <real fix>` in a trial env.
+  the workspace (`<env>/sealed/`). Trial envs are worktrees of sealed checkouts, so they are sealed too. Check it with
+  `git log --all -1 --date-order` and `git cat-file -e <real fix>` in a trial env.
 
-The filesystem is not sealed: the lab's own checkouts, other arms, and any full clone on the machine are a `cd` away, and
-a forge holds the real fix. `[judge].leaks` lists patterns — the fix's sha, `gh issue|pr`, the forge URL, other
-checkouts' paths — that void a trial whose tool calls match one; any path in the lab outside the trial's own arm voids it
-too. Remove scratch full clones of the bench repo before a run. A synthetic seed (a planted defect) has no solution to
-leak and needs no sealing. An `allowed_tools` allowlist is no substitute: agents chain shell commands that no narrow
+The filesystem is not sealed: the lab's own checkouts, other arms, and any full clone on the machine are a `cd` away,
+and a forge holds the real fix. `[judge].leaks` lists patterns — the fix's sha, `gh issue|pr`, the forge URL, other
+checkouts' paths — that void a trial whose tool calls match one; any path in the lab outside the trial's own arm voids
+it too. Remove scratch full clones of the bench repo before a run. A synthetic seed (a planted defect) has no solution
+to leak and needs no sealing. An `allowed_tools` allowlist is no substitute: agents chain shell commands that no narrow
 rule matches, and the bench stops measuring the node.

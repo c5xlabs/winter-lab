@@ -9,6 +9,8 @@ The layout and vocabulary are owned by the extension's context/ docs.
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import json
 import os
 import re
@@ -19,8 +21,8 @@ import time
 import tomllib
 from pathlib import Path
 
-LAB_AUTHOR = {"GIT_AUTHOR_NAME": "winter-lab", "GIT_AUTHOR_EMAIL": "lab@localhost",
-              "GIT_COMMITTER_NAME": "winter-lab", "GIT_COMMITTER_EMAIL": "lab@localhost"}
+LAB_AUTHOR = {"GIT_AUTHOR_NAME": "winter", "GIT_AUTHOR_EMAIL": "winter@localhost",
+              "GIT_COMMITTER_NAME": "winter", "GIT_COMMITTER_EMAIL": "winter@localhost"}
 
 
 def sh(cmd: list[str], cwd: Path | None = None, check: bool = True, **kw) -> str:
@@ -101,7 +103,46 @@ class Experiment:
         sys.exit(f"experiment {self.name} has no arm {name!r}")
 
     def arm_env(self, arm: str) -> str:
-        return f"{self.name}-{arm}"
+        """The arm's lab env name: opaque, because a trial reads its own working directory and agents `cd` to absolute
+        paths — an env named for the experiment or the arm tells the trial what is under test."""
+        return "w" + hashlib.sha256(f"{self.name}/{arm}".encode()).hexdigest()[:7]
+
+    @property
+    def factors(self) -> list[str]:
+        """The experiment's declared factors (`factors = […]`), in path order. An experiment without them predates the
+        rule and keeps the `results/<arm>/r<rep>` layout; `trial` and `run` refuse it."""
+        return list(self.cfg.get("factors") or [])
+
+    def cell(self, arm: str) -> Path:
+        """Where an arm's trials live: `results/<value of each factor>/`, or `results/<arm>/` before factors."""
+        if not self.factors:
+            return self.results / arm
+        values = []
+        for f in self.factors:
+            if (v := self.setting(arm, f)) is None:
+                sys.exit(f"arm {arm} sets no value for factor {f!r}")
+            values.append(str(v).replace("/", "-"))  # `openai/gpt-6.2-sol` is one path level, not two
+        return self.results.joinpath(*values)
+
+    def stem(self, rep: int) -> str:
+        return str(rep) if self.factors else f"r{rep}"
+
+    def records(self, arm: str) -> list[tuple[Path, dict]]:
+        """An arm's trial records, by replicate, each with the directory holding its files."""
+        cell = self.cell(arm)
+        paths = [p for p in cell.glob("*.json") if p.stem.removeprefix("r").isdigit()]
+        return [(p.parent, json.loads(p.read_text())) for p in sorted(paths, key=lambda p: int(p.stem.removeprefix("r")))]
+
+    def check_factors(self) -> None:
+        if not self.factors:
+            sys.exit(f"{self.name} declares no `factors`; every experiment names the factors its results are laid out by "
+                     "(winter-lab:/context/rules.md#lab:declared-factors)")
+        cells = {}
+        for a in self.cfg["arm"]:
+            cell = self.cell(a["name"])
+            if cell in cells:
+                sys.exit(f"arms {cells[cell]} and {a['name']} share the cell {cell.relative_to(self.results)}")
+            cells[cell] = a["name"]
 
     def arm_root(self, arm: str) -> Path:
         return self.lab / self.arm_env(arm) / self.workspace
@@ -132,7 +173,7 @@ def cmd_pin(args) -> None:
     writes `ref = <sha>` for every standalone and the matching `config.lock`. That diff is `pins.patch`; every arm
     is cut from `base` + `pins.patch`, so every arm shares one set of pins."""
     exp = Experiment(args.experiment)
-    if any(exp.results.glob("*/r*.json")):
+    if any(p.stem.removeprefix("r").isdigit() for p in exp.results.rglob("*.json")):
         sys.exit(f"{exp.name} already has trials; never re-pin one — start a new experiment")
     source = exp.source()
     base = sh(["git", "rev-parse", f"{exp.cfg['base']}^{{commit}}"], cwd=source)
@@ -206,15 +247,108 @@ def pin_as_of(root: Path, as_of: str) -> None:
 
 
 def arm_tree(exp: Experiment, source: Path, arm: dict) -> str:
-    """The arm's tree — `base` + `pins.patch` + the arm's patch — built in a throwaway index, never a checkout."""
+    """The arm's tree — `base` + `pins.patch` + the arm's patch, with every `[[repo]]` repointed at the lab-local repo
+    of the arm's variant — built in a throwaway index, never a checkout."""
     pins = json.loads((exp.dir / "pins.json").read_text())
+    local = build_local_repos(exp) if exp.cfg.get("repo") else {}
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
         sh(["git", "read-tree", pins["base"]], cwd=source, env=env)
         for patch in ["pins.patch", arm.get("patch")]:
             if patch:
                 sh(["git", "apply", "--cached", str(exp.dir / patch)], cwd=source, env=env)
+        for name, variants in local.items():
+            variant = (arm.get("repos") or {}).get(name, "base")
+            if variant not in variants:
+                sys.exit(f"arm {arm['name']} asks for {name} variant {variant!r}; [[repo]] declares {sorted(variants)}")
+            url, commit = variants[variant]
+            for path, kind in ((".winter/config.toml", "standalone_repository"), (".winter/config.lock", "standalone")):
+                text = subprocess.run(["git", "show", f":{path}"], cwd=source, env=env, text=True,
+                                      capture_output=True, check=True).stdout
+                fields = {"url": url, "ref": commit} if kind == "standalone_repository" else {"ref": commit, "commit": commit}
+                blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=source, input=set_toml_block(
+                    text, kind, name, fields), text=True, capture_output=True, check=True).stdout.strip()
+                sh(["git", "update-index", "--cacheinfo", f"100644,{blob},{path}"], cwd=source, env=env)
         return sh(["git", "write-tree"], cwd=source, env=env)
+
+
+def set_toml_block(text: str, table: str, name: str, fields: dict[str, str]) -> str:
+    """`text` with the `[[table]]` block whose `name` is `name` carrying `fields` — replaced where present, else added
+    after its `name` line. Edited as text, so the rest of the file stays byte for byte."""
+    blocks = re.split(r"(?m)^(?=\[)", text)
+    for i, block in enumerate(blocks):
+        if block.startswith(f"[[{table}]]") and re.search(rf'(?m)^name\s*=\s*"{re.escape(name)}"\s*$', block):
+            for key, value in fields.items():
+                line = f'{key} = "{value}"'
+                if re.search(rf"(?m)^{key}\s*=", block):
+                    block = re.sub(rf"(?m)^{key}\s*=.*$", lambda _: line, block)
+                else:
+                    block = re.sub(r"(?m)^(name\s*=.*)$", lambda m: f"{m.group(1)}\n{line}", block, count=1)
+            blocks[i] = block
+            return "".join(blocks)
+    sys.exit(f"no [[{table}]] named {name!r} to repoint")
+
+
+# Every lab-local commit carries this identity and instant, so a variant's sha depends on its tree alone.
+LOCAL_COMMIT = {**LAB_AUTHOR, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+0000", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+0000"}
+
+
+def build_local_repos(exp: Experiment) -> dict[str, dict[str, tuple[str, str]]]:
+    """Serve each `[[repo]]` from the lab instead of its remote: per variant (`base`, the pinned commit's tree, plus
+    each declared patch applied to it), one parentless commit with a fixed identity, date, and message — so a rebuild
+    on any machine yields the same sha — in its own bare repo holding only `master`. The bare repos sit under the
+    lab's ignored `.winter/lab/repos/`, at a path digested from experiment, repo, and variant, so a trial sees neither
+    the experiment's name nor another variant's branch. `repos.json` records every sha; a rebuild that differs stops.
+    Returns {repo: {variant: (url, sha)}}."""
+    pins = json.loads((exp.dir / "pins.json").read_text())
+    source = exp.source()
+    config = tomllib.loads(sh(["git", "show", f"{pins['base']}:.winter/config.toml"], cwd=source))
+    declared = {r["name"]: r for r in config.get("standalone_repository", [])}
+    recorded_path = exp.dir / "repos.json"
+    recorded = json.loads(recorded_path.read_text()) if recorded_path.exists() else {}
+    out: dict[str, dict[str, tuple[str, str]]] = {}
+    for spec in exp.cfg["repo"]:
+        name = spec["name"]
+        if name not in declared or name not in pins["extensions"]:
+            sys.exit(f"[[repo]] {name}: only a pinned standalone repository of the workspace can be served locally")
+        cache = exp.lab / ".winter" / "lab" / "cache" / f"{name}.git"
+        if not cache.exists():
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            sh(["git", "clone", "-q", "--bare", declared[name]["url"], str(cache)], timeout=900)
+        pinned = pins["extensions"][name]
+        if subprocess.run(["git", "cat-file", "-e", f"{pinned}^{{commit}}"], cwd=cache).returncode:
+            sh(["git", "fetch", "-q", "origin", "+refs/heads/*:refs/heads/*"], cwd=cache, timeout=900)
+        variants = {"base": None, **spec.get("variants", {})}
+        out[name] = {}
+        for variant, patch in variants.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+                sh(["git", "read-tree", pinned], cwd=cache, env=env)
+                if patch:
+                    sh(["git", "apply", "--cached", str(exp.dir / patch)], cwd=cache, env=env)
+                tree = sh(["git", "write-tree"], cwd=cache, env=env)
+            commit = sh(["git", "commit-tree", tree, "-m", name], cwd=cache, env={**os.environ, **LOCAL_COMMIT})
+            if (want := recorded.get(name, {}).get(variant)) and want != commit:
+                sys.exit(f"{name} variant {variant} rebuilt as {commit[:12]}, recorded {want[:12]}: its patch or the "
+                         "pin changed; an experiment with trials never changes either")
+            digest = hashlib.sha256(f"{exp.name}/{name}/{variant}".encode()).hexdigest()[:10]
+            bare = exp.lab / ".winter" / "lab" / "repos" / digest / f"{name}.git"
+            if not bare.exists():
+                bare.parent.mkdir(parents=True, exist_ok=True)
+                sh(["git", "init", "-q", "--bare", "-b", "master", str(bare)])
+            sh(["git", "push", "-q", "--force", str(bare), f"{commit}:refs/heads/master"], cwd=cache)
+            out[name][variant] = (f"file://{bare}", commit)
+    shas = {n: {v: c for v, (_, c) in vs.items()} for n, vs in out.items()}
+    if shas != recorded:
+        recorded_path.write_text(json.dumps({**recorded, **shas}, indent=2) + "\n")
+    return out
+
+
+def cmd_repos(args) -> None:
+    """Build every `[[repo]]` variant the experiment declares and print its sha and lab-local url."""
+    exp = Experiment(args.experiment)
+    print(json.dumps({n: {v: {"url": u, "sha": c} for v, (u, c) in vs.items()}
+                      for n, vs in build_local_repos(exp).items()}, indent=2))
 
 
 def cmd_arm(args) -> None:
@@ -242,7 +376,7 @@ def cmd_arm(args) -> None:
 
     print(f"initializing arm {env} (worktree, port band, nested ws init) …", file=sys.stderr)
     winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
-    if exp.cfg.get("subagents_follow_arm"):
+    if exp.cfg.get("subagents") or exp.cfg.get("subagents_follow_arm"):
         bind_subagents(exp, args.arm)
     if exp.cfg["bench"].get("as_of"):
         seal_arm(exp, args.arm)
@@ -255,11 +389,14 @@ def cmd_arm(args) -> None:
 
 
 def bind_subagents(exp: Experiment, arm: str) -> None:
-    """Point every agent the arm's extensions install at the arm's own model and effort, in the arm's
-    `config.local.toml`, so a session that delegates still measures only its arm's model."""
+    """Point every agent the arm's extensions install at one model, in the arm's `config.local.toml`: the
+    experiment's `[subagents.<harness>]` model and effort where given, else the arm's own, so a session that delegates
+    still measures only its arm's model. Forks and generic agents are not named agents and inherit the parent's."""
     root = exp.arm_root(arm)
     vendor = exp.setting(arm, "harness", "claude")
-    model, effort = exp.setting(arm, "model"), exp.setting(arm, "effort")
+    fixed = (exp.cfg.get("subagents") or {}).get(vendor)
+    model = fixed["model"] if fixed else exp.setting(arm, "model")
+    effort = fixed.get("effort") if fixed else exp.setting(arm, "effort")
     profile = f'model = "{model}"' + (f', effort = "{effort}"' if effort else "")
     names = set()
     for path in [*root.glob(".winter/ext/*/agents/*.md"), *root.glob("agents/*.md")]:
@@ -331,6 +468,12 @@ def fingerprint(root: Path) -> dict:
     return {"fingerprint": out["digest"], "workspace": out["workspace"], "standalones": out["standalones"]}
 
 
+def untracked(root: Path) -> set[str]:
+    """The arm workspace's untracked paths, as git lists them (a new directory as one entry)."""
+    out = subprocess.run(["git", "status", "--porcelain"], cwd=root, text=True, capture_output=True).stdout
+    return {line[3:] for line in out.splitlines() if line.startswith("?? ")}
+
+
 def cmd_fingerprint(args) -> None:
     exp = Experiment(args.experiment)
     print(json.dumps(fingerprint(exp.arm_root(args.arm)), indent=2))
@@ -353,25 +496,30 @@ def harness_cmd(exp: Experiment, arm: str, prompt: str) -> list[str]:
         "--model", model,
         # The whole session, one event per line: every tool call a trial made is kept beside its record.
         "--output-format", "stream-json", "--verbose",
-        "--max-budget-usd", str(cfg.get("budget_usd_per_trial", 1.0)),
         # Default to the posture the fleet's own workers run under, so the bench measures the node as it
         # really runs; the tamper check, not a permission prompt, is what guards the arm.
         "--permission-mode", cfg.get("permission_mode", "bypassPermissions"),
-        "--no-session-persistence",
+        # Sessions persist, as a fleet worker's do, so usage tooling that reads the session store counts trial spend.
         # User-level settings carry plugins and hooks that would prime every arm alike but
         # are not part of any arm's definition; trials load only the arm's own settings.
         "--setting-sources", cfg.get("setting_sources", "project,local"),
     ]
+    if budget := cfg.get("budget_usd_per_trial"):
+        # Claude Code puts the budget in the model's context ("USD budget: $0/$5"), and a session that sees one
+        # declines to delegate; the fleet sets none. Leave it unset unless the bench is about spend.
+        cmd += ["--max-budget-usd", str(budget)]
     if effort:
         cmd += ["--effort", effort]
     if denied := cfg.get("disallowed_tools"):
         cmd += ["--disallowedTools", ",".join(denied)]
     if tools := cfg["bench"].get("allowed_tools"):
         cmd += ["--allowedTools", ",".join(tools)]
+    # Thinking arrives empty unless summaries are on; the summary is display-only and leaves the model's turn as it was.
+    settings: dict = {"showThinkingSummaries": True}
     # The lab's own CLAUDE.md sits above every arm; keep it out of trial sessions.
-    excludes = [str(exp.lab / "CLAUDE.md"), str(exp.lab / "AGENTS.md")]
     if exp.cfg.get("isolate_lab_context", True):
-        cmd += ["--settings", json.dumps({"claudeMdExcludes": excludes})]
+        settings["claudeMdExcludes"] = [str(exp.lab / "CLAUDE.md"), str(exp.lab / "AGENTS.md")]
+    cmd += ["--settings", json.dumps(settings)]
     return cmd
 
 
@@ -400,21 +548,31 @@ def opencode_payload(stdout: str, prices: dict) -> dict | None:
         "from session_v2 s join t using (id)", (events[0]["sessionID"],)).fetchall()
     db.close()
     usage: dict[str, dict] = {}
-    cost: float | None = 0.0
     for raw, *tokens in rows:
         m = json.loads(raw or "{}")
         name = f"{m.get('providerID')}/{m.get('id')}"
         total = usage.setdefault(name, dict.fromkeys(("input", "output", "reasoning", "cache_read", "cache_write"), 0))
         for key, n in zip(total, tokens):
             total[key] += n
-    for name, t in usage.items():
-        p = prices.get(name)
-        cost = None if p is None or cost is None else cost + (
-            t["input"] * p["input"] + t["cache_read"] * p["cache_read"] + t["cache_write"] * p["cache_write"]
-            + (t["output"] + t["reasoning"]) * p["output"]) / 1e6
+    cost, unpriced = price_opencode(usage, prices)
     return {"result": text, "is_error": any(e.get("type") == "error" for e in events) and not end_state(text),
-            "total_cost_usd": cost, "num_turns": sum(e.get("type") == "step_finish" for e in events),
+            "total_cost_usd": cost, "unpriced_models": unpriced,
+            "num_turns": sum(e.get("type") == "step_finish" for e in events),
             "modelUsage": usage, "segments": 1, "subagents": len(rows) - 1}
+
+
+def price_opencode(usage: dict[str, dict], prices: dict) -> tuple[float | None, list[str]]:
+    """The cost of the priced models' tokens, and every model the experiment has no `[prices."<model>"]` for. A trial
+    whose subagents ran on a bound model the experiment never priced still reports its own cost; the unpriced list says
+    the figure is partial. `None` only when no model is priced."""
+    cost, unpriced = 0.0, []
+    for name, t in usage.items():
+        if (p := prices.get(name)) is None:
+            unpriced.append(name)
+            continue
+        cost += (t["input"] * p["input"] + t["cache_read"] * p["cache_read"] + t["cache_write"] * p["cache_write"]
+                 + (t["output"] + t["reasoning"]) * p["output"]) / 1e6
+    return (None if len(unpriced) == len(usage) else cost), unpriced
 
 
 def session_payload(stdout: str) -> dict | None:
@@ -449,7 +607,9 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
     if seed := bench.get("seed"):
         # --index: a seed may add files, which `commit -a` alone leaves out.
         sh(["git", "apply", "--index", str(exp.dir / seed)], cwd=repo_dir)
-        sh(["git", "-c", "user.name=winter-lab", "-c", "user.email=lab@localhost", "commit", "-q", "-am",
+        # The seeded commit is the change the trial reads first; its author must look like any worker's.
+        name, email = re.fullmatch(r"(.+?)\s*<(.+)>", bench.get("seed_author", "blizzard-worker <worker@localhost>")).groups()
+        sh(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q", "-am",
             bench.get("seed_message", "seeded change under review")], cwd=repo_dir)
     # What the fleet's provisioning would have done before a worker arrived (install dependencies), done outside the
     # measured session so no arm spends its budget on it.
@@ -479,11 +639,12 @@ def cmd_run(args) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     exp = Experiment(args.experiment)
+    exp.check_factors()
     exp.check_capacity()
     arms = [a["name"] for a in exp.cfg["arm"]]
     for rep in range(1, int(exp.cfg.get("replicates", 1)) + 1):
         print(f"wave {rep}: {', '.join(arms)}", file=sys.stderr)
-        todo = [a for a in arms if args.force or not (exp.results / a / f"r{rep}.json").exists()]
+        todo = [a for a in arms if args.force or not (exp.cell(a) / f"{exp.stem(rep)}.json").exists()]
         prepared = {a: prepare_trial_env(exp, a, rep) for a in todo}
         with ThreadPoolExecutor(max_workers=len(todo) or 1) as pool:
             list(pool.map(lambda a: run_trial(exp, a, rep, True, prepared[a]), todo))
@@ -493,9 +654,11 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     root = exp.arm_root(arm)
     if not root.exists():
         sys.exit(f"arm {arm} is not materialized; run `lab.py arm {exp.name} {arm}`")
-    out_dir = exp.results / arm
+    exp.check_factors()
+    out_dir = exp.cell(arm)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_file = out_dir / f"r{rep}.json"
+    stem = exp.stem(rep)
+    out_file = out_dir / f"{stem}.json"
     if out_file.exists() and not force:
         sys.exit(f"{out_file} exists; pass --force to rerun")
 
@@ -512,6 +675,7 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         prompt = prompt.replace("{{work_item}}", Path(work_item).read_text().strip())
 
     before = fingerprint(root)
+    untracked_before = untracked(root)
     started = time.time()
     env = {**os.environ}
     if ttl := exp.cfg.get("prompt_cache_ttl"):
@@ -520,17 +684,28 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     if opencode and (config := exp.cfg.get("opencode_config")):
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
     env["TMPDIR"] = tempfile.mkdtemp(prefix="t-", dir="/tmp")  # parallel trials must not share test scratch
+    # What the runner exports to every worker session, so a trial that follows the preamble's staging and facts
+    # instructions finds them set: a lease-private scratch dir, and the facts table's environment rows.
+    env["BLIZZARD_TMPDIR"] = env["TMPDIR"]
+    env["BLIZZARD_ENV_IDS"] = trial_dir.name
+    env["BLIZZARD_ENV_WORKDIRS"] = str(trial_dir)
     try:
-        proc = subprocess.run(harness_cmd(exp, arm, prompt), cwd=trial_dir, text=True, capture_output=True, env=env,
+        # A fleet worker starts at the workspace root, never inside its feature env; the bench names the trial env by
+        # absolute path.
+        proc = subprocess.run(harness_cmd(exp, arm, prompt), cwd=root, text=True, capture_output=True, env=env,
                               timeout=int(exp.cfg.get("timeout_s", 1800)), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
         proc = subprocess.CompletedProcess(e.cmd, -9, out, "timed out")
     elapsed = time.time() - started
     after = fingerprint(root)
+    strays = sorted(untracked(root) - untracked_before)
 
-    transcript = out_dir / f"r{rep}.transcript.jsonl"
+    transcript = out_dir / f"{stem}.transcript.jsonl"
     transcript.write_text(proc.stdout)
+    # The prompt as sent, placeholders filled: neither harness's transcript records it.
+    (out_dir / f"{stem}.prompt.md").write_text(prompt)
+    export = write_opencode_export(transcript, proc.stdout) if opencode else None
     graded = grade_tests(exp, trial_dir / bench["repo"], out_dir, rep) if exp.cfg.get("judge", {}).get("kind") == "tests" else None
     payload = (opencode_payload(proc.stdout, exp.cfg.get("prices", {})) if opencode else session_payload(proc.stdout))
     payload = payload or {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
@@ -543,6 +718,8 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "result": result_text,
         "is_error": payload.get("is_error", proc.returncode != 0),
         "cost_usd": payload.get("total_cost_usd"),
+        # OpenCode models the experiment gives no price: when any are listed, cost_usd covers only the rest.
+        "unpriced_models": payload.get("unpriced_models") or [],
         "num_turns": payload.get("num_turns"),
         "segments": payload.get("segments"),
         "permission_denials": len(payload.get("permission_denials") or []),
@@ -556,14 +733,43 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "models": sorted((payload.get("modelUsage") or {}).keys()),
         "fingerprint_before": before["fingerprint"],
         "fingerprint_after": after["fingerprint"],
-        "tampered": before["fingerprint"] != after["fingerprint"],
-        "leaks": leak_scan(exp, proc.stdout, root),
+        # The fingerprint covers tracked content only; a write outside the trial env (a test's --basetemp aimed at
+        # the workspace's .winter/) shows up as a new untracked path, and every later trial in the arm can see it.
+        "strays": strays,
+        "tampered": before["fingerprint"] != after["fingerprint"] or bool(strays),
+        "leaks": leak_scan(exp, proc.stdout, root, export.read_text() if export else ""),
+        "reached": reached(exp, proc.stdout, export.read_text() if export else ""),
         "graded": graded,
+        # Server-assigned per session and shifting day to day; behavior differs by it, so every comparison splits on it.
+        "atis_latch": None if opencode else atis_latch(proc.stdout),
     }
     out_file.write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps({**{k: record[k] for k in ("arm", "replicate", "is_error", "cost_usd", "num_turns",
                                                 "permission_denials", "duration_s", "tampered", "leaks")},
                       "graded": {k: v for k, v in (graded or {}).items() if k != "failed"}}))
+
+
+def atis_latch(transcript: str) -> str | None:
+    """The `atis-latch` the session store recorded for this trial's session: `""` when the server assigned none, `None`
+    when the session file cannot be found (an unpersisted session, or a config dir elsewhere)."""
+    session_id = next((e.get("session_id") for e in map(_json_or_none, transcript.splitlines())
+                       if e and e.get("type") == "system" and e.get("subtype") == "init"), None)
+    if not session_id:
+        return None
+    store = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    for path in store.glob(f"*/{session_id}.jsonl"):
+        latches = {e.get("atis", "") for e in map(_json_or_none, path.read_text(errors="ignore").splitlines())
+                   if e and e.get("type") == "atis-latch"}
+        return max(latches, key=len) if latches else None
+    return None
+
+
+def _json_or_none(line: str) -> dict | None:
+    try:
+        value = json.loads(line)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def tool_calls(transcript: str):
@@ -585,14 +791,41 @@ def tool_calls(transcript: str):
                 yield item.get("name"), json.dumps(item.get("input"))
 
 
-def leak_scan(exp: Experiment, transcript: str, arm_root: Path) -> list[str]:
-    """Tool calls that reached past the arm: a path in the lab outside the trial's own arm, or a `[judge].leaks`
-    pattern — the real fix's sha, a forge lookup of the work item. A trial with any is void, never scored."""
+def reached(exp: Experiment, transcript: str, export: str = "") -> list[str]:
+    """The `[judge.reached]` labels whose pattern some tool call's input matched — the top session's, every
+    subagent's in a Claude transcript, every child session's in an OpenCode export. What a trial read or loaded, as
+    opposed to what its end state says."""
+    patterns = exp.cfg.get("judge", {}).get("reached", {})
+    inputs = [text for _, text in tool_calls(transcript)]
+    for row in map(_json_or_none, export.splitlines()):
+        if row and row.get("table") == "part" and row["row"].get("type") == "tool":
+            data = row["row"].get("data") or {}
+            inputs.append(json.dumps((data.get("state") or {}).get("input")))
+    return [label for label, rx in patterns.items() if any(re.search(rx, t) for t in inputs)]
+
+
+# The lab's own design, reached by a relative path from inside an arm: the experiment folders (hypothesis, benches,
+# results), the lab's local state, or the experiment's name anywhere.
+LAB_RELATIVE = re.compile(r"(\.\./)+(experiments|scenarios|\.winter/lab|PRINCIPLES\.md)\b|\.winter/lab/")
+
+
+def leak_scan(exp: Experiment, transcript: str, arm_root: Path, export: str = "") -> list[str]:
+    """Tool calls that reached past the arm: a path in the lab outside the trial's own arm, absolute or relative, the
+    experiment's name, or a `[judge].leaks` pattern — the real fix's sha, a forge lookup of the work item. Every
+    subagent's and child session's calls count. A trial with any is void, never scored."""
     patterns = exp.cfg.get("judge", {}).get("leaks", [])
     lab = re.escape(str(exp.lab))
     outside = re.compile(lab + r"(?!/" + re.escape(str(arm_root.relative_to(exp.lab))) + r")(/[^\s\"']*)?")
     hits = []
-    for _, text in tool_calls(transcript):
+    inputs = [text for _, text in tool_calls(transcript)]
+    for row in map(_json_or_none, export.splitlines()):
+        if row and row.get("table") == "part" and row["row"].get("type") == "tool":
+            inputs.append(json.dumps(((row["row"].get("data") or {}).get("state") or {}).get("input")))
+    for text in inputs:
+        if m := LAB_RELATIVE.search(text):
+            hits.append(f"lab design by relative path: {m.group(0)}")
+        if exp.name in text:
+            hits.append(f"the experiment's name: {text[:200]}")
         hits += [f"pattern {p!r}: {text[:200]}" for p in patterns if re.search(p, text, re.I)]
         if m := outside.search(text.replace("\\/", "/")):
             hits.append(f"outside the arm: {m.group(0)[:200]}")
@@ -606,7 +839,7 @@ def grade_tests(exp: Experiment, repo: Path, out_dir: Path, rep: int) -> dict:
     j = exp.cfg["judge"]
     base = exp.cfg["bench"]["seed_base"]
     sh(["git", "add", "-A"], cwd=repo)
-    (out_dir / f"r{rep}.patch").write_text(sh(["git", "diff", "--cached", base], cwd=repo) + "\n")
+    (out_dir / f"{exp.stem(rep)}.patch").write_text(sh(["git", "diff", "--cached", base], cwd=repo) + "\n")
     commits = sh(["git", "rev-list", "--count", f"{base}..HEAD"], cwd=repo)
     sh(["git", "reset", "-q"], cwd=repo)
     hidden = exp.dir / j.get("hidden", "hidden")
@@ -615,7 +848,7 @@ def grade_tests(exp: Experiment, repo: Path, out_dir: Path, rep: int) -> dict:
             dst = repo / src.relative_to(hidden)
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(src.read_bytes())
-    junit = out_dir / f"r{rep}.junit.xml"
+    junit = out_dir / f"{exp.stem(rep)}.junit.xml"
     cmd = [part.replace("{junit}", str(junit)) for part in j["run"]]
     proc = subprocess.run(cmd, cwd=repo, text=True, capture_output=True, timeout=int(j.get("timeout_s", 1800)))
     outcomes = junit_outcomes(junit) if junit.exists() else {}
@@ -662,9 +895,11 @@ def cmd_probe(args) -> None:
         trial_dir = prepare_trial_env(exp, args.arm, args.rep)
     cmd = harness_cmd(exp, args.arm, PROBE)
     if args.no_isolation and "--settings" in cmd:
-        i = cmd.index("--settings")
-        del cmd[i : i + 2]
-    proc = subprocess.run(cmd, cwd=trial_dir, text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
+        i = cmd.index("--settings") + 1
+        settings = json.loads(cmd[i])
+        settings.pop("claudeMdExcludes", None)
+        cmd[i] = json.dumps(settings)
+    proc = subprocess.run(cmd, cwd=exp.arm_root(args.arm), text=True, capture_output=True, timeout=600, stdin=subprocess.DEVNULL)
     payload = session_payload(proc.stdout) or {}
     loaded = re.findall(r"(/[^\s`'\"]+\.md)", payload.get("result", ""))
     arm_root = str(exp.arm_root(args.arm))
@@ -713,10 +948,13 @@ def verdict_tests(exp: Experiment) -> str:
     and per trial, how close each came."""
     rows, trials = [], []
     for arm in exp.cfg["arm"]:
-        records = [json.loads(p.read_text()) for p in sorted((exp.results / arm["name"]).glob("r*.json"))]
-        for r in records:
+        found = exp.records(arm["name"])
+        records = [r for _, r in found]
+        for d, r in found:
             # Re-scanned with the experiment's current patterns, so a pattern corrected after a run judges every trial.
-            r["leaks"] = leak_scan(exp, (exp.results / arm["name"] / r["transcript"]).read_text(), exp.arm_root(arm["name"]))
+            oc = d / r["transcript"].replace(".transcript.jsonl", ".opencode.jsonl")
+            r["leaks"] = leak_scan(exp, (d / r["transcript"]).read_text(), exp.arm_root(arm["name"]),
+                                   oc.read_text() if oc.exists() else "")
         leaked = [r for r in records if r.get("leaks")]
         valid = [r for r in records if not r["is_error"] and not r["tampered"] and not r.get("leaks")
                  and r["end_state"] is not None and r.get("graded")]
@@ -772,7 +1010,7 @@ def cmd_verdict(args) -> None:
         return
     rows = []
     for arm in exp.cfg["arm"]:
-        records = [json.loads(p.read_text()) for p in sorted((exp.results / arm["name"]).glob("r*.json"))]
+        records = [r for _, r in exp.records(arm["name"])]
         # A trial that never reached its end state measured nothing — a blocked tool, a budget hit — and
         # must not be scored as a miss.
         valid = [r for r in records if not r["is_error"] and not r["tampered"] and r["end_state"] is not None]
@@ -792,6 +1030,9 @@ def cmd_verdict(args) -> None:
             "turns": mean([r["num_turns"] for r in valid]),
             "secs": mean([r["duration_s"] for r in valid]),
             "findings": mean([len((r["end_state"] or {}).get("findings", [])) for r in valid]),
+            "reached": sum(bool(r.get("reached")) for r in valid),
+            "latch": ", ".join(f"{k or 'empty'}×{n}" for k, n in sorted(
+                collections.Counter(r.get("atis_latch") for r in valid if r.get("atis_latch") is not None).items())) or "—",
         })
     lines = [
         f"# Verdict — `{exp.name}`",
@@ -799,13 +1040,13 @@ def cmd_verdict(args) -> None:
         f"Hypothesis: {exp.cfg['hypothesis']}",
         "",
         "| Arm | What differs | Trials | Valid | Tampered | No end state | Off target | Caught seeded defect (of on-target) "
-        "| Mean findings | Mean cost $ | Mean turns | Mean secs |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Reached (of valid) | Latch | Mean findings | Mean cost $ | Mean turns | Mean secs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
             f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} | {r['off_target']} "
-            f"| {r['caught']}/{r['on_target']} "
+            f"| {r['caught']}/{r['on_target']} | {r['reached']}/{r['valid']} | {r['latch']} "
             f"| {fmt(r['findings'], '.1f')} | {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
         )
     lines += [
@@ -821,12 +1062,185 @@ def cmd_verdict(args) -> None:
     print(text)
 
 
+def _fence(text: str, limit: int = 3000) -> str:
+    body = text if len(text) <= limit else text[:limit] + "\n…(truncated)"
+    return f"```\n{body}\n```\n\n"
+
+
+def render_claude(stream: str) -> str:
+    """A Claude Code stream-json transcript as markdown: thinking summaries, tool calls, tool results, and replies, in
+    order, subagent turns marked."""
+    out = []
+    for e in filter(None, map(_json_or_none, stream.splitlines())):
+        kind = e.get("type")
+        if kind == "system" and e.get("subtype") == "init":
+            out.append(f"**init**: model `{e.get('model')}`, cwd `{e.get('cwd')}`\n\nskills: {', '.join(e.get('skills', []))}\n\n")
+        elif kind == "result":
+            out.append(f"---\n**result**: ${e.get('total_cost_usd') or 0:.2f}, {e.get('num_turns')} turns, "
+                       f"{(e.get('duration_ms') or 0) // 1000}s\n")
+        elif kind in ("assistant", "user"):
+            sub = " (subagent)" if e.get("parent_tool_use_id") else ""
+            for b in (e.get("message") or {}).get("content") or []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text":
+                    out.append(f"### reply{sub}\n\n{b['text']}\n\n")
+                elif b.get("type") == "thinking":
+                    out.append(f"### thinking{sub}\n\n{b.get('thinking') or '(empty: thinking summaries were off)'}\n\n")
+                elif b.get("type") == "tool_use":
+                    i = b.get("input") or {}
+                    out.append(f"### tool call{sub}: {b.get('name')}\n\n" + _fence(i.get("command") or json.dumps(i, indent=1)))
+                elif b.get("type") == "tool_result":
+                    c = b.get("content")
+                    c = c if isinstance(c, str) else "\n".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                    out.append(f"### tool result{sub}\n\n" + _fence(c))
+    return "".join(out)
+
+
+def opencode_session_id(stream: str) -> str | None:
+    return next((e["sessionID"] for e in filter(None, map(_json_or_none, stream.splitlines())) if e.get("sessionID")), None)
+
+
+def export_opencode(top: str) -> str:
+    """An OpenCode run's whole session tree, row for row from OpenCode's store, as JSON lines: `{"table": "session" |
+    "message" | "part", "row": {…}}`, each row's `data` parsed. The JSON stream carries only the top session and omits
+    reasoning; the store holds both, every spawned session, and the agent and model each turn ran on — until OpenCode
+    prunes it, so the trial keeps its own copy."""
+    import sqlite3
+
+    db = sqlite3.connect(f"file:{Path.home()}/.local/share/opencode/opencode.db?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    sessions = db.execute(
+        "with recursive t(id, depth) as (select ?, 0 union select s.id, t.depth + 1 from session_v2 s join t on s.parent_id = t.id) "
+        "select s.*, t.depth from session_v2 s join t using (id) order by t.depth, s.time_created", (top,)).fetchall()
+    lines = []
+
+    def emit(table: str, row) -> None:
+        r = dict(row)
+        for key in ("data", "model", "metadata", "permission", "summary_diffs", "revert"):
+            if isinstance(r.get(key), str) and (parsed := _json_or_none(r[key])) is not None:
+                r[key] = parsed
+        lines.append(json.dumps({"table": table, "row": r}))
+
+    for s in sessions:
+        emit("session", s)
+        for m in db.execute("select * from session_message where session_id = ? order by seq", (s["id"],)):
+            emit("message", m)
+        for p in db.execute("select p.* from session_part p join session_message m on m.id = p.message_id "
+                            "where p.session_id = ? order by m.seq, p.ordinal", (s["id"],)):
+            emit("part", p)
+    db.close()
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def render_opencode(export: str) -> str:
+    """An OpenCode run as markdown, from its session-tree export: the top session first, then each session it spawned,
+    with reasoning (OpenCode keeps summary headings) and the agent and model each session ran on."""
+    rows = [r for r in map(_json_or_none, export.splitlines()) if r]
+    if not rows:
+        return "(empty OpenCode export)\n"
+    out = []
+    for s in (r["row"] for r in rows if r["table"] == "session"):
+        sid = s["id"]
+        models = {(j.get("agent"), (j.get("model") or {}).get("id")) for r in rows
+                  if r["table"] == "message" and r["row"]["session_id"] == sid and r["row"]["type"] == "assistant"
+                  and isinstance(j := r["row"]["data"], dict)}
+        who = ", ".join(f"{a or 'top'} on {m}" for a, m in sorted(models, key=str))
+        out.append(f"{'## Session' if s['depth'] == 0 else '## Subagent session'}: {s.get('title')} ({who})\n\n")
+        for r in rows:
+            if r["table"] != "part" or r["row"]["session_id"] != sid:
+                continue
+            kind, p = r["row"]["type"], r["row"]["data"] if isinstance(r["row"]["data"], dict) else {}
+            if kind == "reasoning" and p.get("text"):
+                out.append(f"### thinking\n\n{p['text']}\n\n")
+            elif kind == "text":
+                out.append(f"### reply\n\n{p.get('text', '')}\n\n")
+            elif kind == "tool":
+                state = p.get("state") or {}
+                body = "\n".join(x.get("text", "") for x in state.get("content") or [] if isinstance(x, dict))
+                out.append(f"### tool call: {p.get('name')}\n\n" + _fence(json.dumps(state.get("input"), indent=1))
+                           + "### tool result\n\n" + _fence(body or str(state.get("output", ""))))
+    return "".join(out)
+
+
+def opencode_export_path(transcript: Path) -> Path:
+    return transcript.with_name(transcript.name.removesuffix(".transcript.jsonl") + ".opencode.jsonl")
+
+
+def write_opencode_export(transcript: Path, stream: str) -> Path | None:
+    top = opencode_session_id(stream)
+    if not top:
+        return None
+    path = opencode_export_path(transcript)
+    path.write_text(export_opencode(top))
+    return path
+
+
+def cmd_transcript(args) -> None:
+    """Write a trial's readable transcript beside its record: the prompt it was sent, then the session."""
+    path = Path(args.record)
+    transcript = path if path.name.endswith(".transcript.jsonl") else path.with_name(path.stem + ".transcript.jsonl")
+    stem = transcript.name.removesuffix(".transcript.jsonl")
+    stream = transcript.read_text()
+    opencode = '"sessionID"' in stream[:4000] and '"subtype":"init"' not in stream[:4000]
+    prompt = transcript.with_name(f"{stem}.prompt.md")
+    head = f"# {transcript.parent.name} / {stem}\n\n"
+    if prompt.exists():
+        head += "## Prompt\n\n" + "".join("> " + line for line in prompt.read_text().splitlines(keepends=True)) + "\n\n"
+    else:
+        head += "## Prompt\n\n(not recorded: this trial predates prompt recording)\n\n"
+    if opencode:
+        export = opencode_export_path(transcript)
+        if not export.exists() and not write_opencode_export(transcript, stream):
+            sys.exit(f"{transcript}: no OpenCode session id")
+        body = render_opencode(export.read_text())
+    else:
+        body = render_claude(stream)
+    out = transcript.with_name(f"{stem}.md")
+    out.write_text(head + "## Session\n\n" + body)
+    print(out)
+
+
+def cmd_opencode_export(args) -> None:
+    """Write the session-tree export beside each OpenCode transcript under the given paths that lacks one (or every
+    one, with --force) — for trials run before the lab kept its own copy, while OpenCode's store still holds them."""
+    for root in map(Path, args.paths):
+        for transcript in sorted([root] if root.is_file() else root.rglob("*.transcript.jsonl")):
+            stream = transcript.read_text()
+            if not opencode_session_id(stream) or '"subtype":"init"' in stream[:4000]:
+                continue
+            if opencode_export_path(transcript).exists() and not args.force:
+                continue
+            path = write_opencode_export(transcript, stream)
+            rows = path.read_text().count("\n") if path else 0
+            print(f"{path}: {rows} rows" if rows else f"{transcript}: not in OpenCode's store")
+            if path and not rows:
+                path.unlink()
+
+
+def cmd_latch(args) -> None:
+    """Start one throwaway headless Claude session and print the `atis-latch` the server assigned it."""
+    import uuid
+
+    session_id = str(uuid.uuid4())
+    with tempfile.TemporaryDirectory() as scratch:
+        proc = subprocess.run(["claude", "-p", "Say ok.", "--model", args.model, "--session-id", session_id,
+                               "--output-format", "stream-json", "--verbose"],
+                              cwd=scratch, text=True, capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+    latch = atis_latch(proc.stdout)
+    print(json.dumps({"model": args.model, "atis_latch": latch,
+                      "state": "unknown" if latch is None else ("set" if latch else "empty")}))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pin", help="resolve the shared workspace commit and extension pins")
     p.add_argument("experiment")
     p.set_defaults(fn=cmd_pin)
+    p = sub.add_parser("repos", help="build the lab-local repos an experiment's arms fetch instead of remotes")
+    p.add_argument("experiment")
+    p.set_defaults(fn=cmd_repos)
     p = sub.add_parser("arm", help="materialize one arm workspace")
     p.add_argument("experiment"); p.add_argument("arm")
     p.set_defaults(fn=cmd_arm)
@@ -847,6 +1261,16 @@ def main() -> None:
     p = sub.add_parser("verdict", help="judge every trial and compare arms")
     p.add_argument("experiment")
     p.set_defaults(fn=cmd_verdict)
+    p = sub.add_parser("transcript", help="write a trial's readable markdown transcript beside its record")
+    p.add_argument("record", help="the trial's rN.json or rN.transcript.jsonl")
+    p.set_defaults(fn=cmd_transcript)
+    p = sub.add_parser("opencode-export", help="save OpenCode trials' session trees from OpenCode's store beside them")
+    p.add_argument("paths", nargs="+", help="transcripts, or directories searched for them")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_opencode_export)
+    p = sub.add_parser("latch", help="print the atis-latch a fresh headless session gets now")
+    p.add_argument("--model", default="claude-sonnet-5-5")
+    p.set_defaults(fn=cmd_latch)
     args = ap.parse_args()
     args.fn(args)
 
