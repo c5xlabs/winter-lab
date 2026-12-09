@@ -48,8 +48,11 @@ kind = "markers"                    # every regex must match the end state or re
 markers = ["…"]
 # kind = "tests"                    # a fix bench: hidden tests, a run command, targets (verdict.md)
 # leaks = ["…"]                     # a tool call matching one voids the trial (isolation.md)
-# [judge.reached]                   # label = regex over every tool call's input, subagents included; each record
-# process = "methodology/.*/process\\.md"   # lists the labels it hit, and the verdict counts trials that hit any
+# [judge.reached]                   # label = regex over every tool call's input, subagents included, a `cd` joined
+# process = "methodology/.*/process\\.md"   # to the file read after it; the verdict counts valid trials per label
+# [judge.fan_out]                   # the lead itself spawned at least `min` subagents, or one of `leads`
+# min = 2                           # (named agents that lead a method); the verdict counts valid trials that did
+# leads = ["faceted-reviewer"]
 
 [[arm]]
 name = "a"

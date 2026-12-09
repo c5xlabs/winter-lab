@@ -1046,7 +1046,44 @@ def reached(exp: Experiment, transcript: str, export: str = "") -> list[str]:
         if row and row.get("table") == "part" and row["row"].get("type") == "tool":
             data = row["row"].get("data") or {}
             inputs.append(json.dumps((data.get("state") or {}).get("input")))
+    # A read made after a `cd` names only the file; join it to the directory so a path pattern still sees it.
+    inputs += [f"{d}/{f}" for t in inputs for d, f in CD_READ.findall(t)]
     return [label for label, rx in patterns.items() if any(re.search(rx, t) for t in inputs)]
+
+
+CD_READ = re.compile(r"\bcd\s+([^\s;&|\"]+)\s*(?:;|&&)\s*(?:cat|head|less|bat|sed\s+-n\s+\S+)\s+([^\s;&|\"]+)")
+SPAWN_TOOLS = {"Agent", "Task", "subagent"}
+
+
+def lead_spawns(transcript: str, export: str = "") -> list[str]:
+    """The subagents the trial's own session spawned, by agent name (`generic` when unnamed, `fork` for a fork). Spawns
+    made by those subagents are left out: this is what the lead itself chose to delegate."""
+    rows = [r for r in map(_json_or_none, export.splitlines()) if r]
+    if rows:
+        depth = {r["row"]["id"]: r["row"].get("depth") for r in rows if r.get("table") == "session"}
+        return [
+            ((r["row"].get("data") or {}).get("state") or {}).get("input", {}).get("agent") or "generic"
+            for r in rows
+            if r.get("table") == "part"
+            and r["row"].get("type") == "tool"
+            and (r["row"].get("data") or {}).get("name") in SPAWN_TOOLS
+            and depth.get(r["row"].get("session_id")) == 0
+        ]
+    spawns = []
+    for event in map(_json_or_none, transcript.splitlines()):
+        if not isinstance(event, dict) or event.get("type") != "assistant" or event.get("parent_tool_use_id"):
+            continue
+        for item in (event.get("message") or {}).get("content") or []:
+            if isinstance(item, dict) and item.get("type") == "tool_use" and item.get("name") in SPAWN_TOOLS:
+                spawns.append((item.get("input") or {}).get("subagent_type") or "generic")
+    return spawns
+
+
+def fanned_out(exp: Experiment, spawns: list[str]) -> bool:
+    """`[judge.fan_out]`: the lead ran the method's fan-out — at least `min` spawns of its own, or one of the `leads`,
+    a named agent the method spawns to lead it."""
+    rule = exp.cfg.get("judge", {}).get("fan_out", {})
+    return len(spawns) >= rule.get("min", 2) or any(s in rule.get("leads", []) for s in spawns)
 
 
 # The lab's own design, reached by a relative path from inside an arm: the experiment folders (hypothesis, benches,
@@ -1298,6 +1335,18 @@ def verdict_tests(exp: Experiment) -> str:
     return "\n".join(lines) + "\n"
 
 
+def rejudge_reached(exp: Experiment, path: Path, record: dict) -> dict:
+    """The record with `reached` judged again from its saved transcript and OpenCode export, so a corrected
+    `[judge.reached]` pattern applies to trials already run."""
+    stem = exp.stem(record["replicate"])
+    transcript, export = (path / f"{stem}{suffix}" for suffix in (".transcript.jsonl", ".opencode.jsonl"))
+    if transcript.exists():
+        text, tree = transcript.read_text(), export.read_text() if export.exists() else ""
+        record["reached"] = reached(exp, text, tree)
+        record["lead_spawns"] = lead_spawns(text, tree)
+    return record
+
+
 def cmd_verdict(args) -> None:
     exp = Experiment(args.experiment)
     if exp.cfg.get("judge", {}).get("kind") == "tests":
@@ -1306,11 +1355,17 @@ def cmd_verdict(args) -> None:
         print(text)
         return
     rows = []
+    labels = list(exp.cfg.get("judge", {}).get("reached", {}))
     for arm in exp.cfg["arm"]:
-        records = [r for _, r in exp.records(arm["name"])]
+        records = [rejudge_reached(exp, path, r) for path, r in exp.records(arm["name"])]
         # A trial that never reached its end state measured nothing — a blocked tool, a budget hit — and
         # must not be scored as a miss.
-        valid = [r for r in records if not r["is_error"] and not r["tampered"] and r["end_state"] is not None]
+        # A trial that saw the lab's design measured nothing either: it may have read the treatment.
+        valid = [
+            r
+            for r in records
+            if not r["is_error"] and not r["tampered"] and not r.get("leaks") and r["end_state"] is not None
+        ]
         caught = [judge(exp, r) for r in valid]
         stray = [off_target(exp, r) for r in valid]
         rows.append(
@@ -1320,15 +1375,32 @@ def cmd_verdict(args) -> None:
                 "trials": len(records),
                 "valid": len(valid),
                 "tampered": sum(r["tampered"] for r in records),
+                "leaked": sum(bool(r.get("leaks")) and not r["tampered"] for r in records),
                 "no_end": sum(r["end_state"] is None and not r["is_error"] for r in records),
                 "caught": sum(bool(c) for c, o in zip(caught, stray, strict=False) if not o),
                 "on_target": len(valid) - sum(stray),
                 "off_target": sum(stray),
                 "cost": mean([r["cost_usd"] for r in valid]),
+                "partial": any(r.get("unpriced_models") for r in valid),
                 "turns": mean([r["num_turns"] for r in valid]),
                 "secs": mean([r["duration_s"] for r in valid]),
                 "findings": mean([len((r["end_state"] or {}).get("findings", [])) for r in valid]),
-                "reached": sum(bool(r.get("reached")) for r in valid),
+                "verdicts": " · ".join(
+                    f"{v} {n}"
+                    for v, n in sorted(
+                        collections.Counter(str((r["end_state"] or {}).get("verdict")) for r in valid).items()
+                    )
+                )
+                or "—",
+                "fanned": (
+                    f"{sum(fanned_out(exp, r.get('lead_spawns') or []) for r in valid)}/{len(valid)}"
+                    if exp.cfg.get("judge", {}).get("fan_out") is not None
+                    else "—"
+                ),
+                "reached": " · ".join(
+                    f"{label} {sum(label in (r.get('reached') or []) for r in valid)}" for label in labels
+                )
+                or "—",
                 "latch": ", ".join(
                     f"{k or 'empty'}×{n}"  # noqa: RUF001 -- a count in the verdict table reads as "<latch> times n"
                     for k, n in sorted(
@@ -1345,19 +1417,21 @@ def cmd_verdict(args) -> None:
         "",
         f"Hypothesis: {exp.cfg['hypothesis']}",
         "",
-        "| Arm | What differs | Trials | Valid | Tampered | No end state | Off target "
-        "| Caught seeded defect (of on-target) "
-        "| Reached (of valid) | Latch | Mean findings | Mean cost $ | Mean turns | Mean secs |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Arm | What differs | Trials | Valid | Tampered | Leaked | No end state | Off target "
+        "| Caught seeded defect (of on-target) | End verdicts | Fanned out | Reached (valid trials per label) | Latch "
+        "| Mean findings | Mean cost $ | Mean turns | Mean secs |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         lines.append(
-            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['no_end']} "
-            f"| {r['off_target']} "
-            f"| {r['caught']}/{r['on_target']} | {r['reached']}/{r['valid']} | {r['latch']} "
-            f"| {fmt(r['findings'], '.1f')} | {fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
+            f"| `{r['arm']}` | {r['note']} | {r['trials']} | {r['valid']} | {r['tampered']} | {r['leaked']} "
+            f"| {r['no_end']} | {r['off_target']} | {r['caught']}/{r['on_target']} | {r['verdicts']} | {r['fanned']} "
+            f"| {r['reached']} | {r['latch']} | {fmt(r['findings'], '.1f')} "
+            f"| {'≥' if r['partial'] else ''}{fmt(r['cost'])} | {fmt(r['turns'], '.1f')} | {fmt(r['secs'], '.0f')} |"
         )
     lines += [
+        "",
+        "A cost marked ≥ is partial: some trial ran a model with no published price (`unpriced_models`).",
         "",
         "Counts this small measure the machinery, not the hypothesis: a difference smaller than the drift between "
         "two runs of the control is not a difference. Add replicates (and an A/A control twin) before reading a "
