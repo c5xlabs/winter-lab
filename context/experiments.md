@@ -20,6 +20,9 @@ replicates = 2                                                     # waves; each
 # setting_sources = "project,local"                                # default: user settings never reach a trial
 # isolate_lab_context = true                                       # default: lab CLAUDE.md/AGENTS.md excluded
 # permission_mode = "bypassPermissions"                            # default: the fleet workers' own posture
+# effort = "medium"                                                # reasoning effort
+# subagents_follow_arm = true                                      # bind every workspace subagent to the arm's model
+# disallowed_tools = ["WebFetch", "WebSearch"]                     # Claude Code; OpenCode takes [opencode_config]
 
 [bench]
 prompt = "bench.md"                 # the transformed node prompt; {{trial_dir}}, {{trial_env}}, {{seed_base}} substituted
@@ -46,6 +49,23 @@ name = "b"
 note = "what differs, in a few words"
 patch = "arms/b.patch"              # a diff against the pinned workspace: base + pins.patch
 ```
+
+## Comparing models and harnesses
+
+An `[[arm]]` may set its own `harness` (`claude` or `opencode`), `model`, and `effort`; each overrides the experiment's.
+An OpenCode model is `provider/model`. With `subagents_follow_arm`, the driver writes the arm's
+`[agent_model_overrides]` to its `config.local.toml`, so a trial that delegates stays on the model under test; each
+trial record's `subagents` and `model_usage` show whether it did.
+
+OpenCode on a subscription reports no cost. Give each of its models a `[prices."provider/model"]` table (`input`,
+`cache_read`, `cache_write`, `output`, per MTok) and the driver prices the session tree's tokens.
+`[opencode_config]` is passed to OpenCode as its config, for example `[opencode_config.permission]` to deny web tools.
+
+## Scenarios
+
+A scenario is a replayable piece of real work several experiments share: `scenarios/<name>/` in the lab, holding
+`scenario.toml` (the `[bench]` keys `repo`, `seed_base`, `seed`, `seed_message`, `as_of`, `setup`, `work_item`, and any `leaks` patterns), its patch, and
+`work-item.md`. `[bench].scenario = "<name>"` loads it, and the bench prompt's `{{work_item}}` becomes the work item.
 
 ## Turning a graph node into a bench
 

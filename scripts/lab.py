@@ -58,9 +58,29 @@ class Experiment:
         self.name = name
         self.dir = self.lab / "experiments" / name
         self.cfg = tomllib.loads((self.dir / "experiment.toml").read_text())
+        self._load_scenario()
         self.workspace = self.cfg["workspace"]
         self.results = self.dir / "results"
         self.repo = self._lab_repo()
+
+    def _load_scenario(self) -> None:
+        """`[bench].scenario` names a frozen input shared between experiments, `scenarios/<name>/scenario.toml`. Its keys
+        are the bench's defaults, its `seed` and `work_item` files resolved beside it."""
+        bench = self.cfg["bench"]
+        if not (name := bench.get("scenario")):
+            return
+        root = self.lab / "scenarios" / name
+        scenario = tomllib.loads((root / "scenario.toml").read_text())
+        for key in ("seed", "work_item"):
+            if key in scenario:
+                scenario[key] = str(root / scenario[key])
+        self.cfg["bench"] = {**scenario, **bench}
+        judge = self.cfg.setdefault("judge", {})
+        judge["leaks"] = [*judge.get("leaks", []), *scenario.get("leaks", [])]
+
+    def setting(self, arm: str, key: str, default=None):
+        """A session setting — `harness`, `model`, `effort` — as the arm gives it, else the experiment."""
+        return self.arm(arm).get(key, self.cfg.get(key, default))
 
     def _lab_repo(self) -> dict:
         """The lab's `nested = true` project repo entry for the workspace under study."""
@@ -170,7 +190,9 @@ def pin_as_of(root: Path, as_of: str) -> None:
         repo = root / paths[entry["name"]]
         then = as_of_commit(repo, as_of)
         if not then:
-            sys.exit(f"{entry['name']} has no commit on its mainline before {as_of}")
+            # Younger than the replayed work: no version of it existed then, so it stays as the freeze found it.
+            print(f"  {entry['name']}: no commit before {as_of}; kept at {entry['commit'][:10]}", file=sys.stderr)
+            continue
         if then != entry["commit"]:
             print(f"  {entry['name']}: {entry['commit'][:10]} -> {then[:10]} (as of {as_of})", file=sys.stderr)
             texts = {k: v.replace(entry["commit"], then) for k, v in texts.items()}
@@ -220,6 +242,8 @@ def cmd_arm(args) -> None:
 
     print(f"initializing arm {env} (worktree, port band, nested ws init) …", file=sys.stderr)
     winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
+    if exp.cfg.get("subagents_follow_arm"):
+        bind_subagents(exp, args.arm)
     if exp.cfg["bench"].get("as_of"):
         seal_arm(exp, args.arm)
     local = tomllib.loads((root / ".winter" / "config.local.toml").read_text())
@@ -228,6 +252,26 @@ def cmd_arm(args) -> None:
     exp.results.mkdir(parents=True, exist_ok=True)
     (exp.results / f"arm-{args.arm}.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record, indent=2))
+
+
+def bind_subagents(exp: Experiment, arm: str) -> None:
+    """Point every agent the arm's extensions install at the arm's own model and effort, in the arm's
+    `config.local.toml`, so a session that delegates still measures only its arm's model."""
+    root = exp.arm_root(arm)
+    vendor = exp.setting(arm, "harness", "claude")
+    model, effort = exp.setting(arm, "model"), exp.setting(arm, "effort")
+    profile = f'model = "{model}"' + (f', effort = "{effort}"' if effort else "")
+    names = set()
+    for path in [*root.glob(".winter/ext/*/agents/*.md"), *root.glob("agents/*.md")]:
+        front = path.read_text().split("---")[1:2]
+        found = re.search(r"(?m)^name:\s*[\"']?([\w-]+)", front[0]) if front else None
+        names.add(found.group(1) if found else path.stem)
+    local = root / ".winter" / "config.local.toml"
+    text = local.read_text() if local.exists() else ""
+    if "[agent_model_overrides" not in text:
+        text += "".join(f"\n[agent_model_overrides.{n}]\n{vendor} = {{ {profile} }}\n" for n in sorted(names))
+        local.write_text(text)
+    winter(["ws", "init"], cwd=root, timeout=1800)
 
 
 def seal_repo(repo: Path, cut: str, bare: Path) -> None:
@@ -297,11 +341,16 @@ def cmd_fingerprint(args) -> None:
 # ---------------------------------------------------------------------------
 
 
-def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
+def harness_cmd(exp: Experiment, arm: str, prompt: str) -> list[str]:
+    model, effort = exp.setting(arm, "model"), exp.setting(arm, "effort")
+    if exp.setting(arm, "harness", "claude") == "opencode":
+        # A private server, so the trial's environment reaches it; effort is OpenCode's model variant.
+        return ["opencode", "run", "--standalone", "--auto", "--format", "json",
+                "--model", model + (f"#{effort}" if effort else ""), prompt]
     cfg = exp.cfg
     cmd = [
         "claude", "-p", prompt,
-        "--model", cfg["model"],
+        "--model", model,
         # The whole session, one event per line: every tool call a trial made is kept beside its record.
         "--output-format", "stream-json", "--verbose",
         "--max-budget-usd", str(cfg.get("budget_usd_per_trial", 1.0)),
@@ -313,6 +362,10 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
         # are not part of any arm's definition; trials load only the arm's own settings.
         "--setting-sources", cfg.get("setting_sources", "project,local"),
     ]
+    if effort:
+        cmd += ["--effort", effort]
+    if denied := cfg.get("disallowed_tools"):
+        cmd += ["--disallowedTools", ",".join(denied)]
     if tools := cfg["bench"].get("allowed_tools"):
         cmd += ["--allowedTools", ",".join(tools)]
     # The lab's own CLAUDE.md sits above every arm; keep it out of trial sessions.
@@ -320,6 +373,48 @@ def harness_cmd(exp: Experiment, prompt: str) -> list[str]:
     if exp.cfg.get("isolate_lab_context", True):
         cmd += ["--settings", json.dumps({"claudeMdExcludes": excludes})]
     return cmd
+
+
+def opencode_payload(stdout: str, prices: dict) -> dict | None:
+    """An OpenCode run in the shape of Claude Code's `result` event. The event stream carries only the top session, so
+    tokens come from OpenCode's store, summed over that session and every session it spawned. On a subscription
+    OpenCode reports no cost; `[prices."<model>"]` (per MTok: input, cache_read, cache_write, output) prices the tokens."""
+    import sqlite3
+
+    events = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("sessionID"):
+            events.append(event)
+    if not events:
+        return None
+    texts = [e["part"].get("text", "") for e in events if e.get("type") == "text"]
+    text = next((t for t in reversed(texts) if end_state(t)), texts[-1] if texts else "")
+    db = sqlite3.connect(f"file:{Path.home()}/.local/share/opencode/opencode.db?mode=ro", uri=True)
+    rows = db.execute(
+        "with recursive t(id) as (select ? union select s.id from session_v2 s join t on s.parent_id = t.id) "
+        "select s.model, s.tokens_input, s.tokens_output, s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write "
+        "from session_v2 s join t using (id)", (events[0]["sessionID"],)).fetchall()
+    db.close()
+    usage: dict[str, dict] = {}
+    cost: float | None = 0.0
+    for raw, *tokens in rows:
+        m = json.loads(raw or "{}")
+        name = f"{m.get('providerID')}/{m.get('id')}"
+        total = usage.setdefault(name, dict.fromkeys(("input", "output", "reasoning", "cache_read", "cache_write"), 0))
+        for key, n in zip(total, tokens):
+            total[key] += n
+    for name, t in usage.items():
+        p = prices.get(name)
+        cost = None if p is None or cost is None else cost + (
+            t["input"] * p["input"] + t["cache_read"] * p["cache_read"] + t["cache_write"] * p["cache_write"]
+            + (t["output"] + t["reasoning"]) * p["output"]) / 1e6
+    return {"result": text, "is_error": any(e.get("type") == "error" for e in events) and not end_state(text),
+            "total_cost_usd": cost, "num_turns": sum(e.get("type") == "step_finish" for e in events),
+            "modelUsage": usage, "segments": 1, "subagents": len(rows) - 1}
 
 
 def session_payload(stdout: str) -> dict | None:
@@ -352,7 +447,8 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
     sh(["git", "checkout", "-q", "--detach", bench["seed_base"]], cwd=repo_dir)
     sh(["git", "reset", "-q", "--hard", bench["seed_base"]], cwd=repo_dir)
     if seed := bench.get("seed"):
-        sh(["git", "apply", str(exp.dir / seed)], cwd=repo_dir)
+        # --index: a seed may add files, which `commit -a` alone leaves out.
+        sh(["git", "apply", "--index", str(exp.dir / seed)], cwd=repo_dir)
         sh(["git", "-c", "user.name=winter-lab", "-c", "user.email=lab@localhost", "commit", "-q", "-am",
             bench.get("seed_message", "seeded change under review")], cwd=repo_dir)
     # What the fleet's provisioning would have done before a worker arrived (install dependencies), done outside the
@@ -412,14 +508,20 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     prompt = re.sub(r"<!--.*?-->\s*", "", (exp.dir / (arm_prompt or bench["prompt"])).read_text(), flags=re.S)
     prompt = (prompt.replace("{{trial_dir}}", str(trial_dir)).replace("{{trial_env}}", trial_dir.name)
               .replace("{{seed_base}}", bench["seed_base"]))
+    if work_item := bench.get("work_item"):
+        prompt = prompt.replace("{{work_item}}", Path(work_item).read_text().strip())
 
     before = fingerprint(root)
     started = time.time()
     env = {**os.environ}
     if ttl := exp.cfg.get("prompt_cache_ttl"):
         env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = ttl
+    opencode = exp.setting(arm, "harness", "claude") == "opencode"
+    if opencode and (config := exp.cfg.get("opencode_config")):
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+    env["TMPDIR"] = tempfile.mkdtemp(prefix="t-", dir="/tmp")  # parallel trials must not share test scratch
     try:
-        proc = subprocess.run(harness_cmd(exp, prompt), cwd=trial_dir, text=True, capture_output=True, env=env,
+        proc = subprocess.run(harness_cmd(exp, arm, prompt), cwd=trial_dir, text=True, capture_output=True, env=env,
                               timeout=int(exp.cfg.get("timeout_s", 1800)), stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as e:
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -430,7 +532,8 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
     transcript = out_dir / f"r{rep}.transcript.jsonl"
     transcript.write_text(proc.stdout)
     graded = grade_tests(exp, trial_dir / bench["repo"], out_dir, rep) if exp.cfg.get("judge", {}).get("kind") == "tests" else None
-    payload = session_payload(proc.stdout) or {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
+    payload = (opencode_payload(proc.stdout, exp.cfg.get("prices", {})) if opencode else session_payload(proc.stdout))
+    payload = payload or {"is_error": True, "result": proc.stdout[-4000:], "stderr": proc.stderr[-4000:]}
     result_text = payload.get("result", "") or ""
     record = {
         "experiment": exp.name,
@@ -448,6 +551,8 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
         "transcript": transcript.name,
         # The model that answered, not the one asked for: an alias resolves at run time, and an ID the harness does
         # not know is passed through unchecked.
+        "model_usage": payload.get("modelUsage"),
+        "subagents": payload.get("subagents", sum(name in ("Agent", "Task") for name, _ in tool_calls(proc.stdout))),
         "models": sorted((payload.get("modelUsage") or {}).keys()),
         "fingerprint_before": before["fingerprint"],
         "fingerprint_after": after["fingerprint"],
@@ -461,18 +566,23 @@ def run_trial(exp: "Experiment", arm: str, rep: int, force: bool, trial_dir: Pat
                       "graded": {k: v for k, v in (graded or {}).items() if k != "failed"}}))
 
 
-def tool_inputs(transcript: str):
-    """Every tool call's input from a stream-json transcript, as text."""
+def tool_calls(transcript: str):
+    """Every tool call in a transcript as (tool, input text) — Claude Code's stream-json or OpenCode's json events."""
     for line in transcript.splitlines():
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "tool_use":
+            part = event.get("part") or {}
+            yield part.get("tool"), json.dumps((part.get("state") or {}).get("input"))
         if event.get("type") != "assistant":
             continue
         for item in (event.get("message") or {}).get("content") or []:
             if isinstance(item, dict) and item.get("type") == "tool_use":
-                yield json.dumps(item.get("input"))
+                yield item.get("name"), json.dumps(item.get("input"))
 
 
 def leak_scan(exp: Experiment, transcript: str, arm_root: Path) -> list[str]:
@@ -482,7 +592,7 @@ def leak_scan(exp: Experiment, transcript: str, arm_root: Path) -> list[str]:
     lab = re.escape(str(exp.lab))
     outside = re.compile(lab + r"(?!/" + re.escape(str(arm_root.relative_to(exp.lab))) + r")(/[^\s\"']*)?")
     hits = []
-    for text in tool_inputs(transcript):
+    for _, text in tool_calls(transcript):
         hits += [f"pattern {p!r}: {text[:200]}" for p in patterns if re.search(p, text, re.I)]
         if m := outside.search(text.replace("\\/", "/")):
             hits.append(f"outside the arm: {m.group(0)[:200]}")
@@ -550,7 +660,7 @@ def cmd_probe(args) -> None:
     trial_dir = exp.arm_root(args.arm) / f"t{args.rep}"
     if not trial_dir.exists():
         trial_dir = prepare_trial_env(exp, args.arm, args.rep)
-    cmd = harness_cmd(exp, PROBE)
+    cmd = harness_cmd(exp, args.arm, PROBE)
     if args.no_isolation and "--settings" in cmd:
         i = cmd.index("--settings")
         del cmd[i : i + 2]
