@@ -249,7 +249,7 @@ def cmd_pin(args) -> None:
     winter(["ws", "init", env], cwd=exp.lab, timeout=1800)
     root = exp.lab / env / exp.workspace
     winter(["ws", "update", "--freeze"], cwd=root)
-    if as_of := exp.cfg["bench"].get("as_of"):
+    if (as_of := exp.cfg["bench"].get("as_of")) and (root / ".winter" / "config.lock").exists():
         pin_as_of(root, as_of)
     # Staged first: the lock is a new file the freeze created, and a plain diff skips untracked files. A workspace with
     # no standalones has nothing to freeze and gets no lock, so its pins are an empty patch.
@@ -440,7 +440,11 @@ def build_local_repos(exp: Experiment) -> dict[str, tuple[str, dict[str, tuple[s
                     if p:
                         sh(["git", "apply", "--cached", str(exp.dir / p)], cwd=cache, env=env)
                 tree = sh(["git", "write-tree"], cwd=cache, env=env)
-            if kind == "standalone":
+            if kind == "project" and len(variants) == 1 and not spec.get("patch"):
+                # Nothing to carry and no other variant to match in shape: serve the real commit, not an empty one
+                # an agent would read in `git log` above it.
+                commit_args, identity = None, {}
+            elif kind == "standalone":
                 commit_args, identity = ["-m", name], LOCAL_COMMIT
             else:
                 # It sits on real history an agent reads with `git log`, so it looks like the commits below it: dated
@@ -456,7 +460,11 @@ def build_local_repos(exp: Experiment) -> dict[str, tuple[str, dict[str, tuple[s
                     "GIT_AUTHOR_DATE": when,
                     "GIT_COMMITTER_DATE": when,
                 }
-            commit = sh(["git", "commit-tree", tree, *commit_args], cwd=cache, env={**os.environ, **identity})
+            commit = (
+                base
+                if commit_args is None
+                else sh(["git", "commit-tree", tree, *commit_args], cwd=cache, env={**os.environ, **identity})
+            )
             if (want := recorded.get(name, {}).get(variant)) and want != commit:
                 sys.exit(
                     f"{name} variant {variant} rebuilt as {commit[:12]}, recorded {want[:12]}: its patch or its "
@@ -593,8 +601,11 @@ def seal_arm(exp: Experiment, arm: str) -> None:
             return exp.bench_base(arm)
         return "HEAD" if exp.variant(arm, repo.name) else None  # a served variant is its own cut
 
-    repos = [(p, cut_of(p)) for p in sorted((root / "projects").iterdir())]
-    repos += [(p, "HEAD") for p in sorted((root / ".winter" / "ext").iterdir())]
+    def children(d: Path) -> list[Path]:
+        return sorted(d.iterdir()) if d.is_dir() else []  # a workspace with no extensions has no `.winter/ext`
+
+    repos = [(p, cut_of(p)) for p in children(root / "projects")]
+    repos += [(p, "HEAD") for p in children(root / ".winter" / "ext")]
     for repo, cut in repos:
         if not (repo / ".git").exists():
             continue

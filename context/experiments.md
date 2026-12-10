@@ -117,8 +117,10 @@ and renames survive.
   `base`, carrying the patch, on the repository's main branch. The `base` variant's commit carries only the shared
   `patch` (below), or nothing, so every arm's history has the same shape, and the history below is the real one, because
   agents read `git log` and `git blame` in a real checkout. `base` defaults to `[bench].seed_base` for the bench repo;
-  any other project repo names its own. Set `message` to what a real commit carrying the change would say, and `author`
-  (`"Name <email>"`) to someone who would make it; every variant uses both, dated as its `base`. The arm's `url` points
+  any other project repo names its own. A project repo with no `patch` and no variants is served at `base` itself, with
+  no commit above it: a replayed change reviewed in place reads its real history. Set `message` to what a real commit
+  carrying the change would say, and `author` (`"Name <email>"`) to someone who would make it; every variant uses both,
+  dated as its `base`. The arm's `url` points
   at the variant; a bench repo's trial env is reset to the variant's commit, which is what `{{seed_base}}` then names.
 
 ```toml
