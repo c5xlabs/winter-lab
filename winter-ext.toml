@@ -1,6 +1,6 @@
 name = "winter-lab"
 prefix = "wl"
-description = "A/B experiments over whole winter workspaces — read when designing, materializing, running, or judging a lab experiment."
+description = "Experiments over whole winter workspaces — read when designing, materializing, running, or judging a lab experiment."
 load = "eager"
 requires = []
 

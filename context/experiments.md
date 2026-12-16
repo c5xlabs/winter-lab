@@ -1,13 +1,19 @@
 # Designing an experiment
 
 An experiment is a folder `experiments/<name>/` in the lab, named for its question
-([rules.md](./rules.md#name-the-experiment-for-its-question-labhypothesis-name)). It holds `experiment.toml`, the bench,
-any arm patches, and a `README.md` that explains it (`lab:experiment-readme`). Every finished experiment satisfies
-[rules.md](./rules.md); the `review` skill checks it.
+([rules.md](./rules.md#name-the-experiment-for-its-question-labhypothesis-name)). It holds `experiment.toml`, any arm
+patches, what its type adds, and a `README.md` that explains it (`lab:experiment-readme`). Every finished experiment
+satisfies [rules.md](./rules.md) and its type's own rules.
+
+This file covers what every experiment shares. [experiment-types/index.md](./experiment-types/index.md) lists the types,
+and each one's doc covers what it adds.
 
 ## `experiment.toml`
 
+Every type takes these settings. Its own doc shows the ones it adds.
+
 ```toml
+# kind = "…"                        # the experiment's type (experiment-types/index.md)
 hypothesis = "One sentence the verdict can support or fail to support."
 
 workspace = "blizzard-workspace"    # the lab's nested = true project repo; the arm's directory name
@@ -19,7 +25,7 @@ harness = "claude"
 model = "claude-sonnet-5-5"        # a full ID, never an alias — see models-and-cost.md
 # budget_usd_per_trial = 1.50                                      # unset by default: Claude Code shows it to the model
 replicates = 2                                                     # waves; each wave runs every arm once
-# timeout_s = 1800                                                 # wall clock per session; a fix bench needs more
+# timeout_s = 1800                                                 # wall clock per session; longer work needs more
 # prompt_cache_ttl = "5m"                                          # CLAUDE_CODE_PROMPT_CACHE_TTL for every trial
 # setting_sources = "project,local"                                # default: user settings never reach a trial
 # isolate_lab_context = true                                       # default: lab CLAUDE.md/AGENTS.md excluded
@@ -32,27 +38,16 @@ replicates = 2                                                     # waves; each
 # account_connectors = false                                       # default: no claude.ai connectors (isolation.md)
 
 [bench]
-prompt = "bench.md"                 # the transformed node prompt; {{trial_dir}}, {{trial_env}}, {{seed_base}} substituted
-repo = "blizzard"                   # the arm's project repo the seed lands in
-seed_base = "<full sha>"            # the commit the trial env's repo is reset to before seeding
-seed = "seed.patch"                 # applied and committed as the change the bench works on
-seed_message = "…"                  # the seeded commit's message — the work item's stated intent
+repo = "blizzard"                   # the arm's project repo under study
+seed_base = "<full sha>"            # the commit the trial env's repo is reset to
 # as_of = "<ISO instant>"           # a replay: pin extensions and seal every repo as of then (isolation.md)
 # setup = ["uv sync -q"]            # run in the bench repo before the session — what provisioning would do
 # cwd = "{{trial_dir}}/blizzard"     # where the session starts; default the arm workspace's root (see below)
-# seed_author = "Name <email>"      # the seeded commit's author; default a neutral worker identity
-# allowed_tools = ["Read", "Grep"]  # optional allowlist; narrows the bench below the fleet's posture
+# seed_author = "Name <email>"      # the author of commits the driver makes in the bench repo
+# allowed_tools = ["Read", "Grep"]  # optional allowlist; narrows a trial below the fleet's posture
 
-[judge]
-kind = "markers"                    # every regex must match the end state or result text
-markers = ["…"]
-# kind = "tests"                    # a fix bench: hidden tests, a run command, targets (verdict.md)
+# [judge]
 # leaks = ["…"]                     # a tool call matching one voids the trial (isolation.md)
-# [judge.reached]                   # label = regex over every tool call's input, subagents included, a `cd` joined
-# process = "methodology/.*/process\\.md"   # to the file read after it; the verdict counts valid trials per label
-# [judge.fan_out]                   # the lead itself spawned at least `min` subagents, or one of `leads`
-# min = 2                           # (named agents that lead a method); the verdict counts valid trials that did
-# leads = ["faceted-reviewer"]
 
 [[arm]]
 name = "a"
@@ -120,8 +115,8 @@ and renames survive.
   any other project repo names its own. A project repo with no `patch` and no variants is served at `base` itself, with
   no commit above it: a replayed change reviewed in place reads its real history. Set `message` to what a real commit
   carrying the change would say, and `author` (`"Name <email>"`) to someone who would make it; every variant uses both,
-  dated as its `base`. The arm's `url` points
-  at the variant; a bench repo's trial env is reset to the variant's commit, which is what `{{seed_base}}` then names.
+  dated as its `base`. The arm's `url` points at the variant; a bench repo's trial env is reset to the variant's commit,
+  which is what `{{seed_base}}` then names.
 
 ```toml
 [[repo]]
@@ -141,43 +136,6 @@ A trial that runs `git show HEAD~1` under the seeded commit sees its variant's c
 empty commit. Keep the message neutral to every variant, as the arm commit is
 ([isolation.md — Arm identity](./isolation.md#arm-identity)).
 
-## Scenarios
-
-A scenario is a replayable piece of real work several experiments share: `scenarios/<name>/` in the lab, holding
-`scenario.toml` (the `[bench]` keys `repo`, `seed_base`, `seed`, `seed_message`, `as_of`, `setup`, `work_item`, and any
-`leaks` patterns), its patch, and `work-item.md`. `[bench].scenario = "<name>"` loads it, and the bench prompt's
-`{{work_item}}` becomes the work item.
-
-## Turning a graph node into a bench
-
-Start from the whole envelope a real session of the node receives (`lab:faithful-envelope`). For blizzard that is the
-runner's preamble (`src/blizzard/runner/harness/prompts/blizzard_preamble.md`), the workspace prompt, the facts table
-(runner, chunk, lease, environment, workdir, repository), then the node's prompt
-(`src/blizzard/hub/graphs/<graph>/prompts/<node>.md`) and its `.judgement.md`. Transform it in three moves:
-
-1. **Keep** the role, the axes, the rules, and the output shape verbatim. The bench must exercise what the fleet really
-   runs.
-2. **Seed** every input the node would read from an upstream node or asset. A `blizzard runner artifact get …` read
-   becomes the input stated where the node would have read it, or a file in the trial env. The change a node works on
-   becomes `seed.patch`, committed on `seed_base`. Say plainly which inputs do not exist ("there is no plan asset"), as
-   the real prompt would.
-3. **End** wherever the node would publish an asset or render a judgement. The bench prints the asset's content and the
-   chosen exit as one fenced `json` block and stops.
-
-Each replaced instruction fills its role in the envelope's own voice and never explains itself (`lab:fill-the-role`).
-"The change and the work item are given below" is a filled role; "this is an offline replay, the runner is unavailable"
-tells the trial its work is not real. Leave out the runner verbs rather than forbid them.
-
-Point the bench at its target by absolute path, `{{trial_dir}}/<repo>`: given a relative `git -C <repo> …`, an agent
-will sometimes `cd ..` first. In review-harness-ablation-3 and -4, reviewers in every arm, the control included, ran the
-bench's `git -C blizzard show HEAD` from the wrong directory, landed on the arm workspace's own HEAD, and spent extra
-turns finding the seeded repo. A wandering trial costs more and is noisier, and it hides a real effect if the treatment
-changes how well the agent finds its way.
-
-Put a comment at the top of `bench.md` recording what was kept, seeded, and ended. The driver strips HTML comments
-before sending the prompt, so the trial never reads it. A bench whose node resumes a session begun upstream cannot be
-seeded faithfully; say so in the hypothesis rather than pretend.
-
 ## Arms
 
 - Extension versions are pinned once per experiment: `lab.py pin` freezes every extension at its current commit with
@@ -188,20 +146,4 @@ seeded faithfully; say so in the hypothesis rather than pretend.
   or moves one extension to another commit (the way to test an older or newer harness). A patch that adds, removes, or
   re-pins a standalone edits its `config.lock` entry in the same diff; otherwise winter rewrites the lock during init
   and the arm reads as dirty.
-- Always include the control and an A/A twin. The twin costs a third more and is the only measure of how far two
-  identical runs drift.
-
-## Seeded defects
-
-A bench that reviews a change can measure what a gate misses: plant one defect in `seed.patch` that the code's own
-contract or tests rule out, and write `[judge].markers` that match a finding naming it. Make the defect plausible —
-inside an otherwise sensible change, under a commit message that argues for the change — or the bench measures attention
-to the obvious.
-
-## Replaying real work
-
-The strongest bench is a real chunk replayed: its work item (the forge issue the hub ingested) verbatim as the prompt,
-`seed_base` the parent of its real fix, `as_of` the fix's commit instant, and a `tests` judge built from the fix's own
-tests. Strip the runner plumbing (artifact reads, pushes, declarations) and end on a local commit plus a JSON summary.
-Pick a fix whose tests drive behavior through public seams, and check the workspace commit (`base`) for anything that
-describes the fix. replay-715 is the worked example.
+- Always include a control: the arm every other one is compared with. A type may ask for more arms.

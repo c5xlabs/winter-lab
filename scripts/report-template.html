@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{experiment}} · Lab report</title>
+<style>
+/* Roles and default values follow the diagram-design skill's style guide, so its figures sit on the page unchanged. */
+:root {
+  --paper: #f5f5f5; --sheet: #ffffff; --ink: #2d3142; --muted: #4f5d75; --soft: #5a6580;
+  --rule: rgba(45, 49, 66, 0.14); --rule-solid: #bfc0c0; --accent: #bf4520; --link: #2e5aa8;
+  --found: #1f7a3f; --worked: #f2cc3d; --saw: #f08c2e; --missed: #b3261e;
+  --serif: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --sans: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Geist Mono", ui-monospace, Menlo, monospace;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html { background: var(--paper); }
+body { margin: 0; color: var(--ink); font: 15px/1.6 var(--sans); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+main { max-width: 920px; margin: 32px auto; padding: 56px 64px; background: var(--sheet); border: 1px solid var(--rule); }
+h1, h2, .answer { font-family: var(--serif); font-weight: 400; letter-spacing: -0.01em; text-wrap: balance; }
+h1 { font-size: 36px; line-height: 1.15; margin: 8px 0 16px; }
+h2 { font-size: 25px; line-height: 1.2; margin: 52px 0 12px; padding-top: 16px; border-top: 1px solid var(--ink); }
+h3 { font-size: 15px; font-weight: 600; margin: 0 0 12px; }
+p, ul, ol { margin: 0 0 14px; max-width: 72ch; }
+li { margin-bottom: 6px; }
+a { color: var(--link); }
+code { font: 0.86em var(--mono); overflow-wrap: anywhere; }
+small { font-size: 12px; font-weight: 400; color: var(--soft); }
+.eyebrow { font: 500 11px var(--mono); letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); margin: 0; }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 28px; margin: 0; font-size: 13px; color: var(--muted); }
+.meta div { display: flex; gap: 6px; } .meta dt { color: var(--soft); } .meta dd { margin: 0; }
+.answer { font-size: 23px; line-height: 1.35; max-width: 40em; margin: 0 0 12px; }
+.hypothesis { color: var(--muted); }
+.tiles { display: flex; flex-wrap: wrap; gap: 16px 48px; margin: 24px 0; }
+.tile b { display: block; font: 400 42px/1.1 var(--serif); } .tile span { display: block; font-weight: 600; } .tile small { display: block; }
+figure { margin: 28px 0 36px; break-inside: avoid; }
+figcaption { margin-top: 10px; font-size: 13.5px; color: var(--muted); max-width: 76ch; }
+.note, .key { font-size: 12.5px; color: var(--soft); margin: 8px 0 0; max-width: 84ch; } .key { margin: 0 0 8px; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; vertical-align: top; padding: 7px 12px 7px 0; border-bottom: 1px solid var(--rule); }
+thead th { font-size: 12px; font-weight: 500; color: var(--soft); border-bottom-color: var(--rule-solid); vertical-align: bottom; }
+tbody th { font-weight: 600; } td.n { white-space: nowrap; }
+.legend { list-style: none; display: flex; flex-wrap: wrap; gap: 2px 20px; padding: 0; margin: 0 0 8px; max-width: none; font-size: 12.5px; color: var(--muted); }
+.legend li { margin: 0; } .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+.bars th[scope="row"] { width: 22%; } .bars td.n { width: 16%; } .bars td { vertical-align: middle; }
+.stack { display: flex; gap: 2px; height: 22px; }
+.stack span { min-width: 18px; border-radius: 2px; color: #fff; font: 600 11px/22px var(--sans); text-align: center; }
+.track { height: 14px; border-radius: 2px; background: var(--paper); } .fill { display: block; height: 100%; border-radius: 2px; background: var(--link); }
+/* Best to worst: green, yellow, orange, red. */
+.found { background: var(--found); } .worked-out { background: var(--worked); }
+.w1 { background: var(--found); } .w2 { background: #5fae78; } .w3 { background: #a9d8b6; } .w4 { background: #c9ced6; }
+  .w5 { background: var(--worked); } .stack .w2, .stack .w3, .stack .w4, .stack .w5 { color: #111; }
+  .saw-but-wrong { background: var(--saw); } .missed { background: var(--missed); }
+.stack .worked-out, .stack .saw-but-wrong, .mark.worked-out, .mark.saw-but-wrong { color: #111; }
+.mark { display: inline-block; width: 18px; height: 18px; margin-right: 2px; border-radius: 3px; color: #fff; font: 600 11px/18px var(--sans); text-align: center; }
+.mix td, .mix thead th:not(:first-child) { text-align: center; }
+.shade { background: color-mix(in srgb, var(--link) var(--share, 0%), #fff); border-left: 2px solid #fff; padding-right: 0; }
+.sum th, .sum td { color: var(--soft); font-weight: 400; border-bottom: 0; }
+.strip { position: relative; height: 14px; margin-top: 4px; border-bottom: 1px solid var(--rule-solid); }
+.strip i { position: absolute; bottom: 2px; width: 8px; height: 8px; margin-left: -4px; border-radius: 50%; background: var(--muted); opacity: 0.35; }
+.strip u { position: absolute; bottom: -3px; width: 2px; height: 16px; margin-left: -1px; background: var(--accent); }
+.cost td { width: 27%; padding-right: 24px; } .cost td small { display: block; white-space: nowrap; }
+#arms td:nth-child(3) { white-space: nowrap; }
+.pairs td:nth-child(2), .pairs td:nth-child(3) { width: 34%; }
+.matrix { table-layout: fixed; } .matrix th, .matrix td { padding: 0 20px 0 0; } .matrix thead th { padding-bottom: 6px; } .matrix tbody th { font-weight: 400; }
+.matrix .q { break-inside: avoid; } .matrix .q th { padding-top: 9px; border-bottom: 0; } .matrix .q td { padding-top: 4px; padding-bottom: 9px; }
+.tries { display: flex; gap: 6px; } .agent { display: flex; gap: 1px; }
+.try { display: inline-block; flex: none; width: 9px; height: 18px; border-radius: 1.5px; } .try.unrun { background: #fff; border: 1px solid #d5d8de; }
+.legend .try { width: 9px; height: 18px; vertical-align: middle; }
+.group th, .matrix .group th { padding-top: 14px; font-weight: 600; }
+.drawn svg { width: 100%; height: auto; min-width: 0; display: block; }
+.lead { margin-top: 28px; } .lead p { font-size: 16px; }
+.finding { margin: 0 0 44px; } .finding h3 { font-size: 17px; margin-bottom: 8px; } .finding figure { margin: 16px 0 0; }
+.tally { margin-top: 20px; } .tally td, .tally th { vertical-align: middle; } .tally th:first-child { width: 22%; } .tally .stack { min-width: 70px; height: 18px; } .tally .stack span { line-height: 18px; }
+.tradeoff td:nth-child(2) { width: 26%; } .tradeoff th { white-space: nowrap; } .tradeoff .track { height: 10px; }
+blockquote { margin: 0 0 12px; padding-left: 14px; border-left: 2px solid var(--rule-solid); max-width: 72ch; }
+.example th[scope="row"] { width: 15%; } .example td:last-child { width: 24%; } .example td small { display: block; margin-top: 4px; }
+.example ol { margin: 0; padding-left: 18px; } .example li { margin: 0 0 3px; } .example .hit { font-weight: 700; }
+a.q { text-decoration-color: color-mix(in srgb, var(--link) 40%, transparent); text-underline-offset: 2px; }
+.question { margin: 0 0 26px; scroll-margin-top: 20px; } .question:target { outline: 2px solid var(--link); outline-offset: 10px; }
+.question h3 { font: 600 13px var(--mono); margin: 0 0 8px; }
+.question dl { display: grid; grid-template-columns: 110px 1fr; gap: 4px 16px; margin: 0; font-size: 13.5px; max-width: 84ch; }
+.question dt { color: var(--soft); } .question dd { margin: 0; }
+footer { margin-top: 48px; padding-top: 12px; border-top: 1px solid var(--rule); font-size: 12px; color: var(--soft); }
+@media (max-width: 700px) { main { margin: 0; padding: 28px 20px; border: 0; } h1 { font-size: 28px; } }
+@page { size: letter; margin: 16mm 15mm; }
+@media print {
+  html { background: #fff; } body { font-size: 10.5pt; }
+  main { max-width: none; margin: 0; padding: 0; border: 0; }
+  h2, h3 { break-after: avoid; } h2 { margin-top: 32px; } tr { break-inside: avoid; } p, li { orphans: 3; widows: 3; }
+  thead { display: table-header-group; } .scroll { overflow: visible; }
+  /* Tables of one row per question or trial are longer than a page; let them flow. */
+  #matrix, #trials, #example { break-inside: auto; }
+  a { color: inherit; text-decoration: none; } a.q { color: var(--link); }
+  .try { width: 8px; }
+  .appendix { break-before: page; } .finding { break-inside: avoid; } .question { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="eyebrow">Lab report · {{kind}}</p>
+<h1>[[The question the experiment asks, in plain words]]</h1>
+<dl class="meta">
+<div><dt>Experiment</dt><dd><code>{{experiment}}</code></dd></div>
+<div><dt>Report</dt><dd>{{built}}</dd></div>
+<div><dt>Strength</dt><dd>[[decisive, suggestive, or too small to tell]]</dd></div>
+</dl>
+</header>
+
+<section id="why" class="lead">
+<p>[[Why this was tested: what changed, and what could have gone wrong, in two or three sentences a colleague who has never heard of the lab can follow.]]</p>
+</section>
+
+<section id="answer">
+<h2>Answer</h2>
+<p class="answer">[[The answer in one or two sentences, with its strongest number and how far to trust it.]]</p>
+<!-- figure:headline --><!-- /figure:headline -->
+<p>[[What the reader should do with it, and what would change the answer.]]</p>
+</section>
+
+<section id="results">
+<h2>What we found</h2>
+
+{{results}}
+</section>
+
+{{example}}
+
+<section id="design">
+<h2>How we tested it</h2>
+<p>[[What one trial sees and where it stops, how it is judged, tries, what was held constant.]]</p>
+<p class="hypothesis"><b>Hypothesis, written beforehand.</b> {{hypothesis}}</p>
+<figure id="arms">
+<!-- figure:arms --><!-- /figure:arms -->
+</figure>
+</section>
+
+<section id="limits">
+<h2>What the data can't show</h2>
+<p>[[The claims a reader might draw that this data does not carry, and why.]]</p>
+</section>
+
+<section id="next">
+<h2>Next steps</h2>
+<p>[[What to run or change next, and what each would settle.]]</p>
+</section>
+
+<section id="more" class="appendix">
+<h2>Appendix: more results</h2>
+
+{{more}}
+</section>
+
+{{questions}}
+
+<footer>
+<p>[[Where the numbers come from: the experiment folder, its commit, results/verdict.md, and what drew the figures.]]</p>
+</footer>
+</main>
+</body>
+</html>

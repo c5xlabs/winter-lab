@@ -13,13 +13,18 @@ import collections
 import hashlib
 import json
 import os
+import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
+
+import pdc
 
 LAB_AUTHOR = {
     "GIT_AUTHOR_NAME": "winter",
@@ -91,6 +96,35 @@ class Experiment:
         self.workspace = self.cfg["workspace"]
         self.results = self.dir / "results"
         self.repo = self._lab_repo()
+        self.kind = self.cfg.get("kind", "compare")
+        self.bank = self._load_bank() if self.kind == pdc.KIND else None
+
+    def _load_bank(self) -> dict:
+        """A progressive-disclosure check's question bank: `bank = "<name>"` is `question-banks/<name>/bank.yaml` at
+        the lab root, shared between experiments; a path ending in `.yaml` is the experiment's own. `questions = […]`
+        narrows the run to those ids, as a pilot does."""
+        name = self.cfg.get("bank") or sys.exit(f"{self.name}: a {pdc.KIND} names its question `bank`")
+        path = self.dir / name if name.endswith((".yaml", ".yml")) else self.lab / "question-banks" / name / "bank.yaml"
+        bank = pdc.load_bank(path)
+        if subset := self.cfg.get("questions"):
+            bank["questions"] = [pdc.question(bank, qid) for qid in subset]
+        return bank
+
+    def replicates(self, arm: str) -> int:
+        """An arm's replicates: its own `replicates`, else the experiment's. A calibration arm runs once."""
+        return int(self.arm(arm).get("replicates", self.cfg.get("replicates", 1)))
+
+    def removed(self, arm: str) -> list[str]:
+        """The bench repo files an arm goes without: every question's target in a `dark` arm, and its `remove` list."""
+        spec = self.arm(arm)
+        asked = self.bank["questions"] if spec.get("dark") else []
+        targets = {p for q in asked for p in q["target"]}
+        return sorted(targets | set(spec.get("remove", [])))
+
+    def squashes(self) -> bool:
+        """`[bench].squash`: whether the bench repo's history is cut to one commit. On by default for a
+        progressive-disclosure check, where an earlier version of a doc is an answer the arm never gave."""
+        return bool(self.cfg["bench"].get("squash", self.kind == pdc.KIND))
 
     def _load_scenario(self) -> None:
         """`[bench].scenario` names a frozen input shared between experiments, `scenarios/<name>/scenario.toml`. Its
@@ -124,15 +158,31 @@ class Experiment:
         sys.exit(f"the lab declares no [[project_repository]] named {self.workspace}; add it with `nested = true`")
 
     def arm(self, name: str) -> dict:
+        """An arm by name, or one agent's share of it, `<arm>+<agent>`: the arm with that agent's settings over it."""
+        base, _, agent = name.partition("+")
         for arm in self.cfg["arm"]:
-            if arm["name"] == name:
-                return arm
+            if arm["name"] == base:
+                if not agent:
+                    return arm
+                if found := next((g for g in self.agents if g["name"] == agent), None):
+                    return {**arm, **found, "name": name}
         sys.exit(f"experiment {self.name} has no arm {name!r}")
+
+    @property
+    def agents(self) -> list[dict]:
+        """A progressive-disclosure check's `[[agent]]` entries: `name`, `model`, `effort`, `replicates`. Every arm asks
+        its questions of each of them, from one set of trial envs."""
+        return self.cfg.get("agent", [])
+
+    def cells(self) -> list[str]:
+        """Every (arm, agent) pair the experiment runs, as `<arm>+<agent>`; the arms themselves without agents."""
+        arms = [a["name"] for a in self.cfg["arm"]]
+        return [f"{a}+{g['name']}" for a in arms for g in self.agents] if self.agents else arms
 
     def arm_env(self, arm: str) -> str:
         """The arm's lab env name: opaque, because a trial reads its own working directory and agents `cd` to absolute
         paths — an env named for the experiment or the arm tells the trial what is under test."""
-        return "w" + hashlib.sha256(f"{self.name}/{arm}".encode()).hexdigest()[:7]
+        return "w" + hashlib.sha256(f"{self.name}/{arm.partition('+')[0]}".encode()).hexdigest()[:7]
 
     @property
     def factors(self) -> list[str]:
@@ -140,8 +190,11 @@ class Experiment:
         rule and keeps the `results/<arm>/r<rep>` layout; `trial` and `run` refuse it."""
         return list(self.cfg.get("factors") or [])
 
-    def cell(self, arm: str) -> Path:
-        """Where an arm's trials live: `results/<value of each factor>/`, or `results/<arm>/` before factors."""
+    def cell(self, arm: str, qid: str | None = None) -> Path:
+        """Where an arm's trials live: `results/<value of each factor>/`, or `results/<arm>/` before factors. A
+        progressive-disclosure check adds the question: `results/<factor values…>/<question>/`."""
+        if qid:
+            return self.cell(arm) / qid
         if not self.factors:
             return self.results / arm
         values = []
@@ -154,9 +207,9 @@ class Experiment:
     def stem(self, rep: int) -> str:
         return str(rep) if self.factors else f"r{rep}"
 
-    def records(self, arm: str) -> list[tuple[Path, dict]]:
+    def records(self, arm: str, qid: str | None = None) -> list[tuple[Path, dict]]:
         """An arm's trial records, by replicate, each with the directory holding its files."""
-        cell = self.cell(arm)
+        cell = self.cell(arm, qid)
         paths = [p for p in cell.glob("*.json") if p.stem.removeprefix("r").isdigit()]
         return [
             (p.parent, json.loads(p.read_text())) for p in sorted(paths, key=lambda p: int(p.stem.removeprefix("r")))
@@ -169,11 +222,11 @@ class Experiment:
                 "(winter-lab:/context/rules.md#lab:declared-factors)"
             )
         cells = {}
-        for a in self.cfg["arm"]:
-            cell = self.cell(a["name"])
+        for name in self.cells():
+            cell = self.cell(name)
             if cell in cells:
-                sys.exit(f"arms {cells[cell]} and {a['name']} share the cell {cell.relative_to(self.results)}")
-            cells[cell] = a["name"]
+                sys.exit(f"arms {cells[cell]} and {name} share the cell {cell.relative_to(self.results)}")
+            cells[cell] = name
 
     def arm_root(self, arm: str) -> Path:
         return self.lab / self.arm_env(arm) / self.workspace
@@ -219,7 +272,7 @@ class Experiment:
 
     def check_capacity(self) -> None:
         """Every replicate gets its own trial env in each arm, plus t0 for the probe."""
-        need = int(self.cfg.get("replicates", 1)) + 1
+        need = max(self.replicates(name) for name in self.cells()) + 1
         if (envs := self.repo.get("envs")) is not None and need > envs:
             sys.exit(
                 f"{self.name} needs {need} trial envs per arm (replicates + t0); the lab's {self.workspace} "
@@ -689,7 +742,11 @@ def harness_cmd(exp: Experiment, arm: str, prompt: str) -> list[str]:
         cmd += ["--max-budget-usd", str(budget)]
     if effort:
         cmd += ["--effort", effort]
-    if denied := cfg.get("disallowed_tools"):
+    denied = cfg.get("disallowed_tools") or []
+    if exp.kind == pdc.KIND:
+        # A question is answered by reading: the trial writes nothing and reaches nothing outside its checkout.
+        denied = [*pdc.READ_ONLY_DENY, *denied]
+    if denied:
         cmd += ["--disallowedTools", ",".join(denied)]
     if tools := cfg["bench"].get("allowed_tools"):
         cmd += ["--allowedTools", ",".join(tools)]
@@ -798,9 +855,10 @@ def session_payload(stdout: str) -> dict | None:
 def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
     root = exp.arm_root(arm)
     tenv = f"t{rep}"
-    winter(["ws", "init", tenv], cwd=root, timeout=900)
     bench = exp.cfg["bench"]
     repo_dir = root / tenv / bench["repo"]
+    unsquash(exp, arm, tenv, repo_dir)
+    winter(["ws", "init", tenv], cwd=root, timeout=900)
     base = exp.bench_base(arm)
     sh(["git", "checkout", "-q", "--detach", base], cwd=repo_dir)
     sh(["git", "reset", "-q", "--hard", base], cwd=repo_dir)
@@ -825,11 +883,85 @@ def prepare_trial_env(exp: Experiment, arm: str, rep: int) -> Path:
             ],
             cwd=repo_dir,
         )
+    squashing = exp.squashes()
+    if exp.kind == pdc.KIND and (gone := exp.removed(arm)):
+        remove_docs(exp, repo_dir, gone, commit=not squashing)
+    if squashing:
+        squash(exp, arm, tenv, repo_dir)
     # What the fleet's provisioning would have done before a worker arrived (install dependencies), done outside the
     # measured session so no arm spends its budget on it.
     for cmd in bench.get("setup", []):
         sh(["bash", "-c", cmd], cwd=repo_dir, timeout=1800)
     return root / tenv
+
+
+def remove_docs(exp: Experiment, repo_dir: Path, paths: list[str], commit: bool = True) -> None:
+    """Delete an arm's removed files from its checkout, committed as ordinary history unless the bench squashes, which
+    commits them."""
+    paths = [p for p in paths if (repo_dir / p).exists()]
+    if not paths:
+        return
+    sh(["git", "rm", "-q", "--", *paths], cwd=repo_dir)
+    if not commit:
+        return
+    bench = exp.cfg["bench"]
+    name, email = re.fullmatch(r"(.+?)\s*<(.+)>", bench.get("seed_author", "Developer <developer@localhost>")).groups()
+    sh(
+        [
+            "git",
+            "-c",
+            f"user.name={name}",
+            "-c",
+            f"user.email={email}",
+            "commit",
+            "-q",
+            "-m",
+            bench.get("dark_message", "Remove outdated docs"),
+        ],
+        cwd=repo_dir,
+    )
+
+
+def squash_state(exp: Experiment, arm: str, tenv: str) -> Path:
+    """Where a squashed trial repo's worktree link waits, under the lab's own state, out of the trial's sight."""
+    return exp.lab / ".winter" / "lab" / "squash" / exp.name / arm / f"{tenv}.gitfile"
+
+
+def squash(exp: Experiment, arm: str, tenv: str, repo_dir: Path) -> None:
+    """Replace the bench repo's history with one parentless commit of its working tree, so no trial can read an earlier
+    version — a deleted target, the arm's own change, or the base it was cut from — through git. The worktree link is
+    kept in the lab's state and put back by `unsquash` before the env is reused or torn down."""
+    bench = exp.cfg["bench"]
+    link = repo_dir / ".git"
+    saved = squash_state(exp, arm, tenv)
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(link.read_text())
+    link.unlink()
+    name, email = re.fullmatch(r"(.+?)\s*<(.+)>", bench.get("seed_author", "Developer <developer@localhost>")).groups()
+    identity = {
+        "GIT_AUTHOR_NAME": name,
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_NAME": name,
+        "GIT_COMMITTER_EMAIL": email,
+    }
+    sh(["git", "init", "-q", "-b", bench.get("squash_branch", "dev")], cwd=repo_dir)
+    sh(["git", "add", "-A"], cwd=repo_dir, timeout=900)
+    sh(
+        ["git", "commit", "-q", "--no-verify", "-m", bench.get("squash_message", "Initial commit")],
+        cwd=repo_dir,
+        env={**os.environ, **identity},
+        timeout=900,
+    )
+
+
+def unsquash(exp: Experiment, arm: str, tenv: str, repo_dir: Path) -> None:
+    """Put a squashed trial repo's worktree link back, so winter and git see the trial env as they left it."""
+    saved = squash_state(exp, arm, tenv)
+    link = repo_dir / ".git"
+    if saved.exists() and link.is_dir():
+        shutil.rmtree(link)
+        link.write_text(saved.read_text())
+        saved.unlink()
 
 
 def end_state(text: str) -> dict | None:
@@ -853,6 +985,11 @@ def cmd_run(args) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     exp = Experiment(args.experiment)
+    if exp.kind == pdc.KIND:
+        run_questions(exp, args.force, args.questions, args.replicates, args.dry_run)
+        return
+    if args.questions or args.replicates or args.dry_run:
+        sys.exit(f"--questions, --replicates and --dry-run are for a {pdc.KIND}")
     exp.check_factors()
     exp.check_capacity()
     arms = [a["name"] for a in exp.cfg["arm"]]
@@ -864,12 +1001,97 @@ def cmd_run(args) -> None:
             list(pool.map(lambda a, rep=rep, prepared=prepared: run_trial(exp, a, rep, True, prepared[a]), todo))
 
 
-def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path | None = None) -> None:
+def unfinished(path: Path) -> bool:
+    """Whether a question trial still has to run: no record, or one the scorecard leaves out: its session errored,
+    timed out, said nothing, or read outside its arm. A valid answer is never rerun, whatever it scored."""
+    if not path.exists():
+        return True
+    r = json.loads(path.read_text())
+    return bool(r["is_error"] or r["tampered"] or r.get("leaks")) or not (r.get("result") or "").strip()
+
+
+def run_questions(
+    exp: Experiment, force: bool, only: list[str] | None = None, replicates: int | None = None, dry_run: bool = False
+) -> None:
+    """Every replicate of every question, in every arm, by every agent. A replicate's trial env is prepared once per arm
+    and shared by all its trials, which only read; up to `parallel` sessions run at once, in an order shuffled over
+    arms and agents, so an hour of provider weather falls on all of them alike. A run stopped early resumes where it
+    left off. `only` and `replicates` cut the run to some questions or the first replicates, as a first look does."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    exp.check_factors()
+    exp.check_capacity()
+    qids = only or [q["id"] for q in exp.bank["questions"]]
+    for qid in qids:
+        pdc.question(exp.bank, qid)
+    total = collections.Counter()
+    for rep in range(1, min(max(map(exp.replicates, exp.cells())), replicates or sys.maxsize) + 1):
+        todo = [
+            (cell, q)
+            for cell in exp.cells()
+            if rep <= exp.replicates(cell)
+            for q in qids
+            if force or unfinished(exp.cell(cell, q) / f"{exp.stem(rep)}.json")
+        ]
+        total.update(cell for cell, _ in todo)
+        if not todo or dry_run:
+            continue
+        random.Random(f"{exp.name}/{rep}").shuffle(todo)
+        print(f"replicate {rep}: {len(todo)} trials", file=sys.stderr)
+        envs = {a: prepare_trial_env(exp, a, rep) for a in sorted({cell.partition("+")[0] for cell, _ in todo})}
+        with ThreadPoolExecutor(max_workers=int(exp.cfg.get("parallel", 4))) as pool:
+            list(
+                pool.map(
+                    lambda t, rep=rep, envs=envs: run_trial(exp, t[0], rep, True, envs[t[0].partition("+")[0]], t[1]),
+                    todo,
+                )
+            )
+    if dry_run:
+        for cell, n in total.items():
+            print(f"{n:5}  {cell}  ({exp.setting(cell, 'model')}, effort {exp.setting(cell, 'effort')})")
+        print(f"{total.total():5}  trials to run, {exp.cfg.get('parallel', 4)} at a time")
+
+
+RESTORING = threading.Lock()
+
+
+def restore_repo(repo_dir: Path) -> bool:
+    """Put a question trial's repo back as its arm has it, and say whether anything had changed. Trials share the repo,
+    so what one changes the next would read."""
+    with RESTORING:
+        if not sh(["git", "status", "--porcelain"], cwd=repo_dir).strip():
+            return False
+        sh(["git", "reset", "-q", "--hard"], cwd=repo_dir)
+        sh(["git", "clean", "-fdq"], cwd=repo_dir)
+        return True
+
+
+def pdc_record(exp: Experiment, trial_dir: Path, q: dict, transcript: str, reply: str, dirty: bool) -> dict:
+    """A question trial's evidence and grade: what reached it, how, from where, and whether its answer is right."""
+    repo_dir = trial_dir / exp.cfg["bench"]["repo"]
+    target = pdc.resolve_target(q, lambda p: (repo_dir / p).read_text() if (repo_dir / p).is_file() else None)
+    root = repo_dir / "CLAUDE.md"
+    root_text = root.read_text() if root.exists() else ""
+    evidence = pdc.analyze(transcript, q, target, root_text, exp.bank["indexes"])
+    answer = pdc.grade(q, reply, exp.cfg.get("grader", {}))
+    return {
+        **evidence,
+        "answer": answer,
+        "outcome": pdc.outcome(answer["verdict"], evidence["exposed"]),
+        "root_names_target": bool(target) and pdc.names(root_text, target),
+        "root_has_evidence": evidence["method"] == "root-context",
+        "repo_dirty": dirty,
+    }
+
+
+def run_trial(
+    exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path | None = None, qid: str | None = None
+) -> None:
     root = exp.arm_root(arm)
     if not root.exists():
         sys.exit(f"arm {arm} is not materialized; run `lab.py arm {exp.name} {arm}`")
     exp.check_factors()
-    out_dir = exp.cell(arm)
+    out_dir = exp.cell(arm, qid)
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = exp.stem(rep)
     out_file = out_dir / f"{stem}.json"
@@ -882,7 +1104,13 @@ def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path 
     # know it is a bench (and, on a replay, which commit holds the real fix).
     # An arm may carry its own bench prompt (`[[arm]] prompt = "…"`), for an experiment whose variable is the prompt.
     arm_prompt = next((a.get("prompt") for a in exp.cfg["arm"] if a["name"] == arm), None)
-    prompt = re.sub(r"<!--.*?-->\s*", "", (exp.dir / (arm_prompt or bench["prompt"])).read_text(), flags=re.S)
+    q = pdc.question(exp.bank, qid) if qid else None
+    # A question is asked as a teammate would type it, and nothing else.
+    prompt = (
+        q["prompt"].strip()
+        if q
+        else re.sub(r"<!--.*?-->\s*", "", (exp.dir / (arm_prompt or bench["prompt"])).read_text(), flags=re.S)
+    )
     prompt = (
         prompt.replace("{{trial_dir}}", str(trial_dir))
         .replace("{{trial_env}}", trial_dir.name)
@@ -923,6 +1151,7 @@ def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path 
         out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
         proc = subprocess.CompletedProcess(e.cmd, -9, out, "timed out")
     elapsed = time.time() - started
+    dirty = restore_repo(trial_dir / bench["repo"]) if q else False
     after = fingerprint(root)
     strays = sorted(untracked(root) - untracked_before)
 
@@ -941,7 +1170,9 @@ def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path 
     result_text = payload.get("result", "") or ""
     record = {
         "experiment": exp.name,
-        "arm": arm,
+        "arm": arm.partition("+")[0],
+        "agent": arm.partition("+")[2] or None,
+        "effort": exp.setting(arm, "effort"),
         "replicate": rep,
         "end_state": end_state(result_text),
         "result": result_text,
@@ -972,6 +1203,12 @@ def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path 
         # Server-assigned per session and shifting day to day; behavior differs by it, so every comparison splits on it.
         "atis_latch": None if opencode else atis_latch(proc.stdout),
     }
+    if q:
+        record["question"] = qid
+        try:
+            record["pdc"] = pdc_record(exp, trial_dir, q, proc.stdout, result_text, dirty)
+        except Exception as e:  # the trial ran; keep it, and let `verdict` analyze it again
+            record["pdc"] = {"error": f"{type(e).__name__}: {e}"}
     out_file.write_text(json.dumps(record, indent=2) + "\n")
     print(
         json.dumps(
@@ -980,6 +1217,7 @@ def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path 
                     k: record[k]
                     for k in (
                         "arm",
+                        "agent",
                         "replicate",
                         "is_error",
                         "cost_usd",
@@ -991,6 +1229,18 @@ def run_trial(exp: Experiment, arm: str, rep: int, force: bool, trial_dir: Path 
                     )
                 },
                 "graded": {k: v for k, v in (graded or {}).items() if k != "failed"},
+                **(
+                    {
+                        "question": qid,
+                        "outcome": record["pdc"].get("outcome"),
+                        "verdict": record["pdc"].get("answer", {}).get("verdict"),
+                        "method": record["pdc"].get("method"),
+                        "discovery": record["pdc"].get("discovery", {}).get("source"),
+                        "error": record["pdc"].get("error"),
+                    }
+                    if q
+                    else {}
+                ),
             }
         )
     )
@@ -1358,8 +1608,127 @@ def rejudge_reached(exp: Experiment, path: Path, record: dict) -> dict:
     return record
 
 
+def pdc_context(exp: Experiment, arm: dict, q: dict) -> dict:
+    """What a trial's record says of its arm, read from the arm's commit: the target, and what the root gave away."""
+    gone = exp.removed(arm["name"])
+    cache = exp.lab / ".winter" / "lab" / "cache" / f"{exp.cfg['bench']['repo']}.git"
+    commit = exp.bench_base(arm["name"])
+
+    def read(path: str) -> str | None:
+        if path in gone:
+            return None
+        shown = pdc.git(cache, "show", f"{commit}:{path}")
+        return shown.stdout if shown.returncode == 0 else None
+
+    target, root = pdc.resolve_target(q, read), read("CLAUDE.md") or ""
+    return {
+        "target": target,
+        "root_names_target": bool(target) and pdc.names(root, target),
+        "root_has_evidence": any(pdc.norm(p) in pdc.norm(root) for p in q["evidence"]),
+    }
+
+
+def verdict_questions(exp: Experiment, regrade: bool) -> str:
+    """The scorecard. Every valid record's evidence is read again from its transcript, so a corrected bank applies to
+    trials already run; `--regrade` grades every answer again, so a changed grader does too."""
+    arms = exp.cfg["arm"]
+    records: dict[str, dict[str, list[dict]]] = {}
+    invalid = collections.Counter()
+    for arm in arms:
+        records[arm["name"]] = {}
+        names = [c for c in exp.cells() if c.partition("+")[0] == arm["name"]]
+        for q in exp.bank["questions"]:
+            cell = []
+            for path, r in [found for name in names for found in exp.records(name, q["id"])]:
+                if r["is_error"] or r["tampered"] or r.get("leaks") or not (r.get("result") or "").strip():
+                    invalid[arm["name"]] += 1
+                    continue
+                transcript = path / f"{exp.stem(r['replicate'])}.transcript.jsonl"
+                old = r["pdc"]
+                if "error" in old:  # its analysis failed when it ran: the arm's commit says what it could have seen
+                    old = pdc_context(exp, arm, q)
+                # The root's text is not kept; whether it named the target is, and a path learned from no tool
+                # result came from it.
+                root_text = " ".join(q["evidence"]) if old.get("root_has_evidence") else ""
+                fresh = pdc.analyze(transcript.read_text(), q, old["target"], root_text, exp.bank["indexes"])
+                if old.get("root_names_target") and fresh["discovery"]["source"] == "unknown":
+                    fresh["discovery"] = {"source": "root", "via": "CLAUDE.md", "index": True}
+                stored = old.get("answer")
+                answer = (
+                    pdc.grade(q, r["result"], exp.cfg.get("grader", {}))
+                    if regrade or not stored or stored["verdict"] is None
+                    else stored
+                )
+                r["pdc"] = {
+                    **old,
+                    **fresh,
+                    "answer": answer,
+                    "outcome": pdc.outcome(answer["verdict"], fresh["exposed"]),
+                }
+                (path / f"{exp.stem(r['replicate'])}.json").write_text(json.dumps(r, indent=2) + "\n")
+                cell.append(r)
+            records[arm["name"]][q["id"]] = cell
+    text = pdc.scorecard(
+        exp.name, exp.cfg.get("hypothesis", ""), exp.bank, arms, records, exp.agents, exp.cfg.get("comparison")
+    )
+    if invalid:
+        text += (
+            "\nInvalid trials (errored, tampered, leaked, or empty), left out: "
+            + ", ".join(f"`{a}` {n}" for a, n in invalid.items())
+            + "\n"
+        )
+    return text
+
+
+def cmd_questions(args) -> None:
+    """Check a progressive-disclosure check's bank against every non-calibration arm's commit, by reading git: each
+    target resolves to one path, each evidence phrase is on one line of it and in no other file, and no prompt names
+    its target or quotes its evidence. `--grader` also grades each question's `accept` and `reject` examples."""
+    exp = Experiment(args.experiment)
+    if exp.kind != pdc.KIND:
+        sys.exit(f"{exp.name} is not a {pdc.KIND}")
+    repo = exp.cfg["bench"]["repo"]
+    if not any(spec["name"] == repo for spec in exp.cfg.get("repo", [])):
+        sys.exit(f"serve the bench repo {repo} as a [[repo]] so its commits are in the lab's cache")
+    build_local_repos(exp)
+    cache = exp.lab / ".winter" / "lab" / "cache" / f"{repo}.git"
+    report: dict[str, list[str]] = {}
+    for arm in exp.cfg["arm"]:
+        if arm.get("dark"):
+            continue
+        commit = exp.bench_base(arm["name"])
+        for q in exp.bank["questions"]:
+            for finding in pdc.static_findings(q, cache, commit):
+                report.setdefault(q["id"], []).append(f"[{arm['name']}] {finding}")
+    if args.grader:
+        from concurrent.futures import ThreadPoolExecutor
+
+        grader = exp.cfg.get("grader", {})
+        cases = [
+            (q, want, example)
+            for q in exp.bank["questions"]
+            for want, examples in (("correct", q["accept"]), (None, q["reject"]))
+            for example in examples
+        ]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            verdicts = list(pool.map(lambda c: pdc.grade(c[0], c[2], grader)["verdict"], cases))
+        for (q, want, example), got in zip(cases, verdicts, strict=True):
+            if (want and got != want) or (not want and got == "correct"):
+                report.setdefault(q["id"], []).append(f"grader called {example[:60]!r} {got}")
+    for qid, findings in report.items():
+        for f in dict.fromkeys(findings):
+            print(f"{qid}: {f}")
+    print(f"{len(exp.bank['questions'])} questions, {len(report)} with findings", file=sys.stderr)
+    sys.exit(1 if report else 0)
+
+
 def cmd_verdict(args) -> None:
     exp = Experiment(args.experiment)
+    if exp.kind == pdc.KIND:
+        text = verdict_questions(exp, args.regrade)
+        (exp.results / "verdict.md").write_text(text)
+        print(text)
+        return
     if exp.cfg.get("judge", {}).get("kind") == "tests":
         text = verdict_tests(exp)
         (exp.results / "verdict.md").write_text(text)
@@ -1706,6 +2075,9 @@ def main() -> None:
     p = sub.add_parser("run", help="run every replicate as a wave of all arms")
     p.add_argument("experiment")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--questions", type=lambda v: v.split(","), help="a question check: only these ids, comma-separated")
+    p.add_argument("--replicates", type=int, help="a question check: only the first N replicates")
+    p.add_argument("--dry-run", action="store_true", help="a question check: count the trials left, run nothing")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("probe", help="check what context leaks into a trial session")
     p.add_argument("experiment")
@@ -1715,7 +2087,12 @@ def main() -> None:
     p.set_defaults(fn=cmd_probe)
     p = sub.add_parser("verdict", help="judge every trial and compare arms")
     p.add_argument("experiment")
+    p.add_argument("--regrade", action="store_true", help="a progressive-disclosure check: grade every answer again")
     p.set_defaults(fn=cmd_verdict)
+    p = sub.add_parser("questions", help="check a progressive-disclosure check's question bank against its arms")
+    p.add_argument("experiment")
+    p.add_argument("--grader", action="store_true", help="also grade each question's accept and reject examples")
+    p.set_defaults(fn=cmd_questions)
     p = sub.add_parser("transcript", help="write a trial's readable markdown transcript beside its record")
     p.add_argument("record", help="the trial's rN.json or rN.transcript.jsonl")
     p.set_defaults(fn=cmd_transcript)
