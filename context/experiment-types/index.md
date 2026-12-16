@@ -25,5 +25,5 @@ Every type's doc has these sections, under these names. The shared docs and work
 
 Write its doc here with those sections, and add its row to the first table. Work only that type needs, such as
 [writing a question bank](../workflows/write-a-question-bank.md), can be its own workflow, linked from the type's doc.
-No shared doc changes: a shared doc that would need to name the new type is holding something that belongs in a type's
-doc.
+Its code is a package of its own too ([driver.md](../driver.md#shared-modules-know-no-type)). No shared doc changes: a
+shared doc that would need to name the new type is holding something that belongs in a type's doc.

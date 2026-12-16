@@ -192,10 +192,10 @@ transcript for files opened outside the trial env, and redo those trials whateve
 ## Run
 
 Trials only read: the driver denies Edit, Write, web tools, and the forge, deploy, and package commands
-(`pdc.READ_ONLY_DENY`). So one trial env per arm and replicate serves every question, prepared once, and up to
-`parallel` sessions run at once. A question is sent as written, with nothing appended. Results sit at
-`results/<factor values…>/<question>/<n>.*`, and `verdict` writes the scorecard to `results/verdict.md`: per arm, then
-per question.
+(`READ_ONLY_DENY` in `scripts/modules/disclosure/settings.py`). So one trial env per arm and replicate serves every
+question, prepared once, and up to `parallel` sessions run at once. A question is sent as written, with nothing
+appended. Results sit at `results/<factor values…>/<question>/<n>.*`, and `verdict` writes the scorecard to
+`results/verdict.md`: per arm, then per question.
 
 Trials of one replicate run in an order shuffled over arms and agents. `run` resumes: it asks only what has no answer
 yet, and asks again when a session errored or timed out, never because of a score. `run <exp> --dry-run` counts what is

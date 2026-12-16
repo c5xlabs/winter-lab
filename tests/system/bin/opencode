@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""A stand-in for `opencode run`: prints a session's events and leaves the session tree in OpenCode's store."""
+
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+args, cwd = sys.argv[1:], Path.cwd()
+env = {k: os.environ.get(k) for k in ("OPENCODE_CONFIG_CONTENT", "ENABLE_CLAUDEAI_MCP_SERVERS", "BLIZZARD_ENV_IDS")}
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps({"opencode": args, "cwd": str(cwd), "env": env}) + "\n")
+
+path = Path.home() / ".local/share/opencode/opencode.db"
+path.parent.mkdir(parents=True, exist_ok=True)
+db = sqlite3.connect(path)
+db.executescript("""
+create table if not exists session_v2 (id text, parent_id text, title text, model text, time_created int,
+  tokens_input int, tokens_output int, tokens_reasoning int, tokens_cache_read int, tokens_cache_write int);
+create table if not exists session_message (id text, session_id text, type text, data text, seq int);
+create table if not exists session_part (id text, session_id text, message_id text, type text, data text, ordinal int);
+""")
+top = f"ses{db.execute('select count(*) from session_v2').fetchone()[0]}"
+gpt, mini = {"providerID": "openai", "id": "gpt"}, {"providerID": "openai", "id": "mini"}
+for sid, parent, model in ((top, None, gpt), (f"{top}c", top, mini)):
+    db.execute("insert into session_v2 values (?,?,?,?,1,1000,200,50,300,40)", (sid, parent, f"t{sid}", json.dumps(model)))
+    said = {"agent": "build" if parent else None, "model": {"id": model["id"]}}
+    db.execute("insert into session_message values (?,?,'assistant',?,1)", (f"m{sid}", sid, json.dumps(said)))
+    tool = {"name": "bash" if parent else "subagent", "state": {
+        "input": {"command": "cat docs/guide.md"} if parent else {"agent": "scout"}, "content": [{"text": "ok"}]}}
+    for i, (kind, data) in enumerate((("reasoning", {"text": "hm"}), ("tool", tool), ("text", {"text": "done"}))):
+        db.execute("insert into session_part values (?,?,?,?,?,?)", (f"p{sid}{i}", sid, f"m{sid}", kind, json.dumps(data), i))
+db.commit()
+final = "Done.\n```json\n{\"verdict\": \"pass\", \"findings\": []}\n```"
+for event in (
+    {"type": "tool_use", "part": {"tool": "subagent", "state": {"input": {"agent": "scout"}}}},
+    {"type": "text", "part": {"text": final}},
+    {"type": "step_finish", "part": {}},
+):
+    print(json.dumps({**event, "sessionID": top}))

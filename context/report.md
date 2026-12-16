@@ -60,7 +60,8 @@ Always produce both. The HTML is the source and the PDF is printed from it, so p
 ## Look
 
 White page, dark ink, hairline rules, a serif for the title and answer, one accent. Green, yellow, orange and red run
-from best to worst. A mark, number, or label stands beside the color. `scripts/report-template.html` carries the look.
+from best to worst. A mark, number, or label stands beside the color. `scripts/modules/report/report-template.html`
+carries the look.
 
 ## Drawing figures with diagram-design
 

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""A stand-in for headless Claude Code. A grading call answers from the reply it is given; a trial session reads docs,
+works by what its prompt says, and prints a stream-json transcript."""
+
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+opts = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
+prompt, cwd, model = args[args.index("-p") + 1], Path.cwd(), opts["--model"]
+watched = ("ENABLE_CLAUDEAI_MCP_SERVERS", "CLAUDE_CODE_PROMPT_CACHE_TTL", "BLIZZARD_ENV_IDS", "BLIZZARD_ENV_WORKDIRS")
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps({"claude": args, "cwd": str(cwd), "env": {k: os.environ.get(k) for k in watched}}) + "\n")
+
+if opts["--output-format"] == "json":
+    reply = prompt.split("Answer to grade:\n")[1]
+    verdict = "correct" if "forty-two" in reply else "partial" if "forty" in reply else "wrong"
+    said = {"claim": "c", "missing": "" if verdict == "correct" else "the number", "contradicted": "", "verdict": verdict}
+    print(json.dumps({"result": "```json\n" + json.dumps(said) + "\n```", "total_cost_usd": 0.001}))
+    sys.exit()
+
+session = opts.get("--session-id") or hashlib.sha256(f"{prompt}{cwd}{model}".encode()).hexdigest()[:12]
+out, n = [{"type": "system", "subtype": "init", "session_id": session, "model": model, "cwd": str(cwd)}], 0
+
+
+def call(tool, given, result, parent=None):
+    global n
+    n += 1
+    use = {"type": "tool_use", "id": f"t{n}", "name": tool, "input": given}
+    back = {"type": "tool_result", "tool_use_id": f"t{n}", "content": result}
+    out.append({"type": "assistant", "message": {"content": [use]}, "parent_tool_use_id": parent})
+    out.append({"type": "user", "message": {"content": [back]}, "parent_tool_use_id": parent})
+
+
+def read(path):
+    full = cwd / path
+    call("Read", {"file_path": str(full)}, full.read_text() if full.exists() else "no such file")
+    return full.read_text() if full.exists() else ""
+
+
+text = "Nothing to say."
+if "list the full path of every CLAUDE.md" in prompt:
+    text = "\n".join(f"`{p / 'CLAUDE.md'}`" for p in (cwd, *cwd.parents) if (p / "CLAUDE.md").exists())
+elif "how many widgets" in prompt:
+    root = read("CLAUDE.md") if "haiku" in model else ""
+    body = "".join(read(p) for p in re.findall(r"\]\((\S+?\.md)\)", root)) or ""
+    if "sonnet" in model:
+        call("Bash", {"command": "grep -rn widgets docs | head"}, "\n".join(
+            f"{p.relative_to(cwd)}:{line}" for p in sorted(cwd.glob("docs/*.md")) for line in p.read_text().splitlines()))
+        body = "".join(p.read_text() for p in cwd.glob("docs/*.md"))
+    text = "It holds forty-two widgets." if "forty-two widgets" in body else "Perhaps forty."
+    (cwd / "scratch.txt").write_text("left behind\n")
+elif "which color" in prompt:
+    call("Bash", {"command": "cd docs && cat color.md"}, (cwd / "docs/color.md").read_text()
+         if (cwd / "docs/color.md").exists() else "cat: color.md: No such file")
+    text = "Teal, as the doc says." if (cwd / "docs/color.md").exists() else ""
+elif "Review" in prompt:
+    call("Agent", {"subagent_type": "reviewer", "prompt": "look"}, "looked")
+    call("Agent", {"prompt": "look again"}, "looked")
+    call("Bash", {"command": "cd docs && cat guide.md"}, "guide", parent="t1")
+    if "peek" in prompt:
+        call("Bash", {"command": "ls ../../../experiments"}, "ab")
+    found = {"verdict": "block", "findings": [{"anchor": "app.py:2", "note": "divides by zero"}]}
+    text = "Done.\n```json\n" + json.dumps(found) + "\n```"
+elif "Fix" in prompt:
+    repo = Path(re.search(r"Fix the bug in (\S+)", prompt)[1])
+    (repo / "app.py").write_text("def ratio(a, b):\n    return a / b if b else 0\n")
+    text = "Fixed.\n```json\n{\"status\": \"done\"}\n```"
+out.append({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": text}]}})
+usage = {model: {"inputTokens": 10, "outputTokens": 5}}
+for part in (text, "Woken.") if "```json" in text else (text,):
+    out.append({"type": "result", "result": part, "is_error": False, "total_cost_usd": 0.0123, "num_turns": n + 1,
+                "duration_ms": 2000, "modelUsage": usage, "usage": {"input_tokens": 10}, "permission_denials": []})
+store = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "p"
+store.mkdir(parents=True, exist_ok=True)
+(store / f"{session}.jsonl").write_text(json.dumps({"type": "atis-latch", "atis": "a1" if "haiku" in model else ""}) + "\n")
+print("\n".join(map(json.dumps, out)))

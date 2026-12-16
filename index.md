@@ -71,6 +71,7 @@ When the request is a whole workflow, follow it. It sends you to the facts it ne
 | [context/verdict.md](./context/verdict.md)                               | …reading results and deciding what they support                                                    |
 | [context/models-and-cost.md](./context/models-and-cost.md)               | …choosing a model, pricing trials, or setting the prompt-cache lifetime                            |
 | [context/report.md](./context/report.md)                                 | …deciding what a lab report holds and may claim, how it looks, or how its figures and PDF are made |
+| [context/driver.md](./context/driver.md)                                 | …changing the driver's code under `scripts/`, or writing a new type's                              |
 
 The driver is `scripts/lab.py`; run it from the lab root as `python3 .winter/ext/lab/scripts/lab.py <command> …`.
 
