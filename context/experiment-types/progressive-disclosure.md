@@ -202,9 +202,9 @@ yet, and asks again when a session errored or timed out, never because of a scor
 left; `--questions <ids>` and `--replicates <n>` run part of the design first, as a look at cost and behavior whose
 trials count.
 
-The bank is YAML, so run the driver as `uv run --with pyyaml python3 .winter/ext/lab/scripts/lab.py …`. This type adds
-`questions <exp> [--grader]`, which checks the bank against the arms, and `verdict <exp> --regrade`, which grades the
-stored answers again.
+The bank is YAML, so run the driver as `uv run --with pyyaml python3 .winter/ext/winter-lab/scripts/lab.py …`. This type
+adds `questions <exp> [--grader]`, which checks the bank against the arms, and `verdict <exp> --regrade`, which grades
+the stored answers again.
 
 Run `questions <exp> --grader` before the first wave. Run the dark arm first, and rewrite what its answers show another
 doc states before the other arms' trials count.

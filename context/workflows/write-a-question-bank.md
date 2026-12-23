@@ -2,7 +2,7 @@
 
 Write or revise the questions a [progressive-disclosure check](../experiment-types/progressive-disclosure.md) asks: one
 per target doc, with evidence, a reference answer, and grader examples. Read that doc in full first, its **Rules** above
-all. Every command runs from the lab root as `uv run --with pyyaml python3 .winter/ext/lab/scripts/lab.py …`.
+all. Every command runs from the lab root as `uv run --with pyyaml python3 .winter/ext/winter-lab/scripts/lab.py …`.
 
 1. **List the targets.** One question per doc whose reachability is under study. For a doc that moves between arms, list
    every path it has; for a fact a root file states itself in one arm, the target is that root file and the doc that
