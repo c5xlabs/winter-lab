@@ -12,7 +12,7 @@ name = "blizzard-workspace"
 url = "git@github.com:paul-gross/blizzard-workspace.git"
 nested = true
 envs = 10                                          # trial envs per arm: t0 plus up to nine replicates
-cmd = ["mise trust -q tools/winter-cli/mise.toml"]  # each arm runs the winter CLI its own commit carries
+cmd = ["mise trust -q tools/winter-cli/mise.toml"]  # only for a commit whose CLI still has that file
 ```
 
 `nested = true` makes the repo data to the lab, never an extension: its root `AGENTS.md`, skills, and agents reach
@@ -48,8 +48,10 @@ Then `winter ws init <env>` does the rest, because winter checks out an existing
    from the lab's overlay reaches an arm.
 4. A bare `winter ws init` inside the arm: its projects, its extensions at their pins, its `AGENTS.winter.md`.
 
-An arm's port footprint is `(envs + 2) × 20`, and winter refuses an env whose nested footprint exceeds the lab's
-`ports_per_env`. Raise both together. `lab.py` refuses an experiment whose `replicates + 1` exceeds `envs`.
+An arm's port footprint is `(envs + 2)` times the studied workspace's own `ports_per_env`, 20 by default. Half of the
+lab's `ports_per_env` goes to the arm and the other half to the lab env itself, so winter refuses an env whose footprint
+exceeds that half: `envs = 10` needs at least 480. Raise both together. `lab.py` refuses an experiment whose
+`replicates + 1` exceeds `envs`.
 
 Re-running `arm` on a materialized arm re-runs `winter ws init` if the arm is still the same tree, and refuses if it is
 not. To re-cut an arm, run `winter ws destroy <env> --force` first. The `--force` is needed because the arm's lab commit

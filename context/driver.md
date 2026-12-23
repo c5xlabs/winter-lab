@@ -39,11 +39,4 @@ To add a type, write:
 
 ## Checking a change
 
-```sh
-uvx ruff check . && uvx ruff format --check .
-uvx pyright --pythonversion 3.11 scripts
-uv run --with pytest --with pyyaml pytest tests
-```
-
-`tests/conventions/` holds the layers above to their imports. `tests/system/` runs the driver in a miniature lab with
-real git and stand-ins for `winter` and the harnesses, so it costs nothing. `tests/unit/` covers the rules on their own.
+[verification/matrix.md](./verification/matrix.md) lists the checks and what each covers.
