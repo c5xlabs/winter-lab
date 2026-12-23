@@ -73,7 +73,7 @@ When the request is a whole workflow, follow it. It sends you to the facts it ne
 | [context/report.md](./context/report.md)                                 | …deciding what a lab report holds and may claim, how it looks, or how its figures and PDF are made |
 | [context/driver.md](./context/driver.md)                                 | …changing the driver's code under `scripts/`, or writing a new type's                              |
 
-The driver is `scripts/lab.py`; run it from the lab root as `python3 .winter/ext/lab/scripts/lab.py <command> …`.
+The driver is `scripts/lab.py`; run it from the lab root as `python3 .winter/ext/winter-lab/scripts/lab.py <command> …`.
 
 - Experiment commands, taking `<experiment>`: `pin`, `arm`, `fingerprint`, `probe`, `trial`, `run`, `verdict`. A type
   may add commands and flags; the **Run** section of its doc names them.

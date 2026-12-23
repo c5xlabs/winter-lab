@@ -3,7 +3,7 @@
 Pin, materialize, probe, and run an experiment's waves of trials, or resume one. Read
 [`../topology.md`](../topology.md), [`../isolation.md`](../isolation.md), and the **Run** section of
 [the type's doc](../experiment-types/index.md) first: what that section asks for happens inside the steps below. Every
-command runs from the lab root as `python3 .winter/ext/lab/scripts/lab.py …`.
+command runs from the lab root as `python3 .winter/ext/winter-lab/scripts/lab.py …`.
 
 1. **Pin** — `pin <exp>`, once, unless the design step already pinned. If `results/` already holds trials, never re-pin;
    start a new experiment instead. Fix any arm patch it reports as no longer applying.

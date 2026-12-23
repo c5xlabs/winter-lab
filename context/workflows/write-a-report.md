@@ -8,9 +8,9 @@ three first; this is the order of work. Every command runs from the lab root.
 1. **Start from a judged experiment.** If `results/verdict.md` is missing or older than the newest record, judge it
    first by [`./judge-an-experiment.md`](./judge-an-experiment.md). Read the experiment's `README.md`,
    `experiment.toml`, and `results/verdict.md`.
-2. **Lay out the report**: `uv run -q --with pyyaml python3 .winter/ext/lab/scripts/report.py <exp>` writes `data.json`
-   and `report.html` in `experiments/<exp>/report/`, figures filled and prose left as `[[…]]`. `--out <dir>` writes a
-   draft elsewhere.
+2. **Lay out the report**: `uv run -q --with pyyaml python3 .winter/ext/winter-lab/scripts/report.py <exp>` writes
+   `data.json` and `report.html` in `experiments/<exp>/report/`, figures filled and prose left as `[[…]]`. `--out <dir>`
+   writes a draft elsewhere.
 3. **Read the trials behind the numbers.** Read the trials where arms differ, and the ones the type's doc names. A
    finding names what those trials did, not only their count.
 4. **Write the prose.** Replace every `[[…]]` in `report.html`: the limits first, then the findings, then the answer, so
